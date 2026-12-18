@@ -9,7 +9,11 @@ own harness.
 - `src/main.rs`: arguments and startup; picks the TUI or plain mode.
 - `src/agent.rs`: the agent thread. System prompt, streaming `/chat/completions`, the tool loop, context
   compaction. It sends `Ev` events to the frontend and receives `ToAgent` messages from it.
+- `src/prompt.md`: the system prompt, as plain text. `{model}`, `{cwd}` and the other placeholders are filled in by
+  `prompt_values` in `agent.rs`; a test checks that every placeholder is one it knows.
 - `src/tools.rs`: the tool definitions (`specs`) and their implementations (`run`).
+- `src/edit.rs`: how edit_file finds old_string, including its fallbacks.
+- `src/todo.rs`: the todo tool's plan. The plan lives in the agent, not in a file.
 - `src/tui.rs`: the ratatui full-screen interface.
 - `src/plain.rs`: line-based mode, used when stdin or stdout is not a terminal, or with `--plain`.
 - `src/server.rs`: health checks, and starting RustingStrata when nothing answers.
@@ -19,6 +23,8 @@ To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle 
 
 ## Working rules
 
+- Never change files with run_shell. PowerShell's file writing adds a byte-order mark and mangles escapes. If
+  edit_file keeps failing, read its error (it shows the nearest lines in the file) and copy old_string from there.
 - Change files in small steps with edit_file. Do not rewrite a whole file with write_file: a long reply gets cut
   off at the output limit and the change is lost.
 - Prefer the simplest design that handles the cases at hand. If a change needs more than about 150 new lines,

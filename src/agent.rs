@@ -1,7 +1,8 @@
-﻿//! The agent thread: keeps the conversation, streams replies from the server, runs tool calls
+//! The agent thread: keeps the conversation, streams replies from the server, runs tool calls
 //! and reports everything to the frontend as `Ev` events. The frontend sends `ToAgent` messages.
 
 use crate::Res;
+use crate::todo;
 use crate::tools::{self, ToolCall, Ui};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -112,7 +113,7 @@ pub enum Ev {
     Usage { prompt: u64, generated: u64, secs: f64 },
     NeedApproval,
     TurnDone,
-    /// A TODO list update: "- [ ] fix the build\n- [x] write tests".
+    /// The model's plan changed: one line per step, "[x] done", "[>] active", "[ ] pending".
     Todo(String),
 }
 
@@ -137,6 +138,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
             known_len: 0,
             queued: RefCell::new(Vec::new()),
             check_failure: None,
+            plan: Vec::new(),
         };
         while let Ok(msg) = agent.rx.recv() {
             match msg {
@@ -162,6 +164,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
                 }
                 ToAgent::Reset => {
                     agent.queued.borrow_mut().clear();
+                    agent.plan.clear();
                     agent.messages.truncate(1);
                     agent.known_tokens = 0;
                     agent.known_len = 0;
@@ -187,6 +190,8 @@ struct Agent {
     queued: RefCell<Vec<String>>,
     /// The report of the last check, while it fails.
     check_failure: Option<String>,
+    /// The model's plan from the todo tool. It survives compaction, since it isn't part of `messages`.
+    plan: Vec<todo::Item>,
 }
 
 #[derive(Default)]
@@ -235,6 +240,15 @@ impl Agent {
 
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Relaxed)
+    }
+
+    /// The todo tool: replaces the plan and shows it.
+    fn set_plan(&mut self, call: &ToolCall) -> Res<String> {
+        let args: Value = serde_json::from_str(&call.args).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
+        self.plan = todo::parse(&args)?;
+        let list = todo::render(&self.plan);
+        self.send(Ev::Todo(list.clone()));
+        Ok(format!("Plan saved:\n{list}"))
     }
 
     /// Runs the check command and returns a report for the model, or None when there is no check.
@@ -437,7 +451,7 @@ impl Agent {
                 } else if self.cancelled() {
                     "Not run: the user cancelled.".to_string()
                 } else {
-                    let outcome = tools::run(&self.cfg.cwd, call, &*self);
+                    let outcome = if call.name == "todo" { self.set_plan(call) } else { tools::run(&self.cfg.cwd, call, &*self) };
                     log_call(call, &outcome);
                     match outcome {
                         Ok(s) => {
@@ -500,6 +514,13 @@ impl Agent {
             "stream_options": {"include_usage": true},
             "max_tokens": self.reply_limit(),
         });
+        // While the plan has open steps, show it last. It is sent with this request only, never stored, so
+        // the conversation (and the server's cache of it) isn't filled with old copies.
+        if let Some(reminder) = todo::reminder(&self.plan) {
+            if let Some(m) = body["messages"].as_array_mut() {
+                m.push(json!({"role": "user", "content": reminder}));
+            }
+        }
         // Sampling from the Qwen3.6 model card: its "precise coding" set when thinking, its instruct set otherwise.
         // presence_penalty stays 0 in both: it pushes away from tokens already used, and code repeats names.
         let (temperature, top_p) = if self.shared.think.load(Relaxed) { (0.6, 0.95) } else { (0.7, 0.8) };
@@ -598,31 +619,33 @@ impl Ui for Agent {
     }
 }
 
-fn system_prompt(cfg: &Config, info: &ServerInfo) -> String {
+/// The system prompt's text. Placeholders such as {model} are filled in by `system_prompt`.
+const PROMPT: &str = include_str!("prompt.md");
+
+/// Replaces each `{key}` in `template` with its value. Text in braces that is not a key is left alone.
+fn fill(template: &str, values: &[(&str, String)]) -> String {
+    values.iter().fold(template.to_string(), |s, (k, v)| s.replace(&format!("{{{k}}}"), v))
+}
+
+fn prompt_values(cfg: &Config, info: &ServerInfo) -> Vec<(&'static str, String)> {
     let gpu = info.gpu.as_deref().map(|g| format!(" on its {g} GPU")).unwrap_or_default();
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "the user's PC".into());
     let ctx = if info.max_ctx > 0 { format!("{} tokens", info.max_ctx) } else { "a fixed number of tokens".into() };
-    let mut s = format!(
-        "You are {model}, running locally on {host}, the user's own Windows computer. You are served by \
-RustingStrata, a local inference engine, at {url}{gpu}.\n\
-Your training data says that you run on Alibaba Cloud servers. That is not true here: there is no cloud, no \
-network service and no company in the loop, and nothing you see or do leaves this machine. If you are unsure, you \
-can check with run_shell, for example with nvidia-smi.\n\
-Today's date is {date}. The working directory is {cwd}.\n\n\
-Use the tools to look at and change files and to run commands. Shell commands run in Windows PowerShell 5.1, so \
-use PowerShell syntax. Relative paths are resolved against the working directory. Read a file before editing it. \
-The user approves commands and file changes; if they decline one, adjust instead of retrying it unchanged. When \
-the task is done, reply briefly with what you did and anything that did not work.\n\nWhen faced with a large or complex task, **always** break it down into smaller pieces first using the todo tools:\n1. Call `todo_add` to create a list of small, concrete steps.\n2. Work through them one at a time, marking each done with `todo_complete` when finished.\n3. Use `todo_list` to check your progress.\n4. Remove finished items with `todo_remove` when the task is fully done.\nThis keeps you organized, prevents you from losing your place, and makes large tasks manageable.\n\nEach reply is limited to {reply} tokens and the whole conversation to {ctx}. A reply that hits either limit \
-is cut off and its tool call is not run, so work in small steps: change existing files with several small \
-edit_file calls rather than rewriting them (several changes to one file can go in one call's edits array), and \
-keep each write_file short. When the conversation grows long, old tool results are removed and the conversation \
-may be replaced by a summary, so read a file again rather than relying on an old copy.",
-        reply = if info.max_ctx > 0 { MAX_TOKENS.min(info.max_ctx / 4) } else { MAX_TOKENS },
-        model = info.model,
-        url = cfg.url,
-        date = today(),
-        cwd = cfg.cwd.display(),
-    );
+    let reply = if info.max_ctx > 0 { MAX_TOKENS.min(info.max_ctx / 4) } else { MAX_TOKENS };
+    vec![
+        ("model", info.model.clone()),
+        ("host", host),
+        ("url", cfg.url.clone()),
+        ("gpu", gpu),
+        ("date", today()),
+        ("cwd", cfg.cwd.display().to_string()),
+        ("reply", reply.to_string()),
+        ("ctx", ctx),
+    ]
+}
+
+fn system_prompt(cfg: &Config, info: &ServerInfo) -> String {
+    let mut s = fill(PROMPT.trim_end(), &prompt_values(cfg, info));
     if let Some(check) = &cfg.check {
         s.push_str(&format!(
             "\n\nAfter each step in which you change files, the harness runs `{check}` itself and adds the result to \
@@ -667,4 +690,26 @@ fn today() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A typo in prompt.md, like {modle}, would otherwise reach the model as literal text.
+    #[test]
+    fn prompt_placeholders_are_all_filled() {
+        let cfg = Config { url: "http://x/v1".into(), model: "m".into(), cwd: PathBuf::from("."), check: None };
+        let info = ServerInfo { model: "TestModel".into(), max_ctx: 1000, gpu: None };
+        let values = prompt_values(&cfg, &info);
+        let known: Vec<&str> = values.iter().map(|(k, _)| *k).collect();
+        for (i, _) in PROMPT.match_indices('{') {
+            let Some(len) = PROMPT[i + 1..].find('}') else { continue };
+            let word = &PROMPT[i + 1..i + 1 + len];
+            if !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                assert!(known.contains(&word), "prompt.md uses {{{word}}}, which prompt_values doesn't fill in");
+            }
+        }
+        assert!(fill(PROMPT, &values).starts_with("You are TestModel"));
+    }
 }

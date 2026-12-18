@@ -8,6 +8,7 @@ mod edit;
 mod md;
 mod plain;
 mod server;
+mod todo;
 mod tools;
 mod tui;
 

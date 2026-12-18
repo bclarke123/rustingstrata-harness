@@ -71,6 +71,8 @@ struct App<'a> {
     busy_since: Instant,
     ctx_used: u64,
     rate: Option<f64>,
+    /// Steps done and total in the model's plan.
+    plan: Option<(usize, usize)>,
     quit: bool,
 }
 
@@ -91,6 +93,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         busy_since: Instant::now(),
         ctx_used: 0,
         rate: None,
+        plan: None,
         quit: false,
     };
     app.push(Kind::Info, format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
@@ -175,7 +178,12 @@ impl App<'_> {
             }
             Ev::NeedApproval => self.state = State::Approval,
             Ev::TurnDone => self.state = State::Idle,
-            Ev::Todo(text) => self.push(Kind::Info, text),
+            Ev::Todo(text) => {
+                let done = text.lines().filter(|l| l.starts_with("[x]")).count();
+                self.plan = Some((done, text.lines().count()));
+                self.push(Kind::Tool, "plan".into());
+                self.push(Kind::Output, text);
+            }
         }
     }
 
@@ -340,6 +348,7 @@ impl App<'_> {
                 let _ = self.tx.send(ToAgent::Reset);
                 self.entries.clear();
                 self.ctx_used = 0;
+                self.plan = None;
                 self.push(Kind::Info, "new conversation".into());
             }
             "/think" => match set_think(self.shared, text.split_whitespace().nth(1)) {
@@ -456,6 +465,9 @@ impl App<'_> {
             format!(" · think {think} · yolo {}", on_off(self.shared.yolo.load(Relaxed))),
             dim,
         ));
+        if let Some((done, total)) = self.plan.filter(|(d, t)| d < t) {
+            spans.push(Span::styled(format!(" · plan {done}/{total}"), Style::new().fg(Color::Cyan)));
+        }
         if let Some(r) = self.rate {
             spans.push(Span::styled(format!(" · {r:.0} tok/s"), dim));
         }

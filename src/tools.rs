@@ -106,34 +106,16 @@ pub fn specs() -> Value {
                  "hide": {"type": "array", "items": {"type": "string"},
                           "description": "Folder or file names to leave out."}}),
           &[]),
-        f("todo_add",
-          "Add one or more TODO items to the task list. Use this to break down large tasks into smaller pieces. \
-           Each item gets a unique auto-generated ID. The list is persisted in TODO.json in the working directory.",
+        f("todo",
+          "Write your plan for a task with several steps: the whole list each time, replacing the previous one. \
+           Mark the step you are working on active and finished steps done. The harness shows you the plan \
+           before each reply.",
           json!({"items": {"type": "array",
                            "items": {"type": "object",
-                                     "properties": {
-                                         "title": {"type": "string", "description": "Description of the task."}
-                                     },
-                                     "required": ["title"]
-                                    },
-                           "description": "One or more items to add."}}),
-          &[]),
-        f("todo_list",
-          "Show the current TODO list with checkboxes: [ ] for pending, [x] for done.",
-          json!({}),
-          &[]),
-        f("todo_complete",
-          "Mark one or more TODO items as complete. Use the IDs shown by todo_list.",
-          json!({"ids": {"type": "array",
-                         "items": {"type": "integer"},
-                         "description": "IDs of items to mark complete."}}),
-          &[]),
-        f("todo_remove",
-          "Remove one or more TODO items permanently. Use the IDs shown by todo_list.",
-          json!({"ids": {"type": "array",
-                         "items": {"type": "integer"},
-                         "description": "IDs of items to remove."}}),
-          &[]),
+                                     "properties": {"text": {"type": "string"},
+                                                    "status": {"type": "string", "enum": ["pending", "active", "done"]}},
+                                     "required": ["text", "status"]}}}),
+          &["items"]),
     ])
 }
 
@@ -213,7 +195,7 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&path, content)?;
+            std::fs::write(&path, content.trim_start_matches('\u{feff}'))?;
             Ok(format!("wrote {}", path.display()))
         }
         "edit_file" => {
@@ -254,6 +236,11 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
                 }
                 text = a.text;
                 total += a.count;
+            }
+            // PowerShell 5.1 and .NET write UTF-8 with a byte-order mark; source files shouldn't have one.
+            if let Some(rest) = text.strip_prefix('\u{feff}') {
+                text = rest.to_string();
+                notes.push("removed a byte-order mark from the start of the file".into());
             }
             if crlf {
                 text = text.replace('\n', "\r\n");
@@ -370,81 +357,6 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
             let mut count = 0;
             tree(&path, "", depth, &hide, &mut out, &mut count)?;
             Ok(out)
-        }
-        "todo_add" | "todo_list" | "todo_complete" | "todo_remove" => {
-            let todo_path = resolve(cwd, "TODO.json");
-            let mut items: Vec<Value> = match std::fs::read_to_string(&todo_path) {
-                Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            let next_id = items.iter().filter_map(|v| v["id"].as_u64()).max().unwrap_or(0) + 1;
-            match call.name.as_str() {
-                "todo_add" => {
-                    let new_items: Vec<Value> = match args["items"].as_array() {
-                        Some(a) => a.clone(),
-                        None => vec![json!({"title": ""})],
-                    };
-                    let mut all: Vec<String> = Vec::new();
-                    for item in &new_items {
-                        let title = item["title"].as_str().unwrap_or("").to_string();
-                        if title.is_empty() {
-                            return Err("each item must have a non-empty 'title'".into());
-                        }
-                        let id = next_id + all.len() as u64;
-                        all.push(format!("- [ ] {title} (id: {id})"));
-                        items.push(json!({"id": id, "title": title, "done": false}));
-                    }
-                    std::fs::write(&todo_path, serde_json::to_string_pretty(&items).unwrap())?;
-                    ui.show(Ev::Todo(all.join("\n")));
-                    Ok(format!("Added {} item(s).\n{}", new_items.len(), all.join("\n")))
-                }
-                "todo_list" => {
-                    let lines: Vec<String> = items.iter().map(|v| {
-                        let id = v["id"].as_u64().unwrap_or(0);
-                        let title = v["title"].as_str().unwrap_or("");
-                        let mark = if v["done"].as_bool().unwrap_or(false) { "x" } else { " " };
-                        format!("- [{mark}] {title} (id: {id})")
-                    }).collect();
-                    let text = if lines.is_empty() { "No TODO items yet.".to_string() } else { lines.join("\n") };
-                    ui.show(Ev::Todo(text.clone()));
-                    Ok(text)
-                }
-                "todo_complete" => {
-                    let ids: Vec<u64> = match args["ids"].as_array() {
-                        Some(a) => a.iter().filter_map(|v| v.as_u64()).collect(),
-                        None => return Err("'ids' must be an array of integers".into()),
-                    };
-                    if ids.is_empty() {
-                        return Err("'ids' must not be empty".into());
-                    }
-                    let mut updated = 0u64;
-                    for item in &mut items {
-                        if ids.contains(&item["id"].as_u64().unwrap_or(0)) {
-                            item["done"] = json!(true);
-                            updated += 1;
-                        }
-                    }
-                    std::fs::write(&todo_path, serde_json::to_string_pretty(&items).unwrap())?;
-                    ui.show(Ev::Todo(format!("Marked {updated} item(s) as complete.")));
-                    Ok(format!("Marked {updated} item(s) as complete."))
-                }
-                "todo_remove" => {
-                    let ids: Vec<u64> = match args["ids"].as_array() {
-                        Some(a) => a.iter().filter_map(|v| v.as_u64()).collect(),
-                        None => return Err("'ids' must be an array of integers".into()),
-                    };
-                    if ids.is_empty() {
-                        return Err("'ids' must not be empty".into());
-                    }
-                    let before = items.len();
-                    items.retain(|v| !ids.contains(&v["id"].as_u64().unwrap_or(0)));
-                    let removed = before - items.len();
-                    std::fs::write(&todo_path, serde_json::to_string_pretty(&items).unwrap())?;
-                    ui.show(Ev::Todo(format!("Removed {removed} item(s).")));
-                    Ok(format!("Removed {removed} item(s)."))
-                }
-                _ => unreachable!(),
-            }
         }
         other => Err(format!("unknown tool '{other}'").into()),
     }
@@ -681,6 +593,13 @@ mod tests {
     }
 
     #[test]
+    fn edit_removes_a_byte_order_mark() {
+        let (r, after) = edit("bom", "\u{feff}fn main() {}\n", json!({"old_string": "main", "new_string": "start"}));
+        assert!(r.unwrap().contains("byte-order mark"));
+        assert_eq!(after, "fn start() {}\n");
+    }
+
+    #[test]
     fn base64_matches_known_values() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
@@ -769,35 +688,5 @@ mod tests {
         let (r, after) = edit("all", "a a", json!({"old_string": "a", "new_string": "b", "replace_all": true}));
         assert!(r.is_ok());
         assert_eq!(after, "b b");
-    }
-
-    #[test]
-    fn todo_add_list_complete_remove() {
-        let dir = std::env::temp_dir().join(format!("harness-test-{}-todo", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let call = |name: &str, args: Value| {
-            run(&dir, &ToolCall { id: "1".into(), name: name.into(), args: args.to_string() }, &Yes).unwrap()
-        };
-        // Start with an empty list
-        let out = call("todo_list", json!({}));
-        assert_eq!(out, "No TODO items yet.");
-        // Add items
-        let out = call("todo_add", json!({"items": [{"title": "fix the build"}, {"title": "write tests"}]}));
-        assert!(out.contains("Added 2 item(s)"));
-        assert!(out.contains("fix the build") && out.contains("write tests"));
-        // List them
-        let out = call("todo_list", json!({}));
-        assert!(out.contains("[ ] fix the build") && out.contains("[ ] write tests"));
-        // Complete item 1
-        let out = call("todo_complete", json!({"ids": [1]}));
-        assert!(out.contains("1 item(s) as complete"));
-        let out = call("todo_list", json!({}));
-        assert!(out.contains("[x] fix the build") && out.contains("[ ] write tests"));
-        // Remove item 2
-        let out = call("todo_remove", json!({"ids": [2]}));
-        assert!(out.contains("1 item(s)"));
-        let out = call("todo_list", json!({}));
-        assert!(out.contains("[x] fix the build") && !out.contains("write tests"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
