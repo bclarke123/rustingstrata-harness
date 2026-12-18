@@ -21,7 +21,10 @@ To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle 
 
 - Change files in small steps with edit_file. Do not rewrite a whole file with write_file: a long reply gets cut
   off at the output limit and the change is lost.
+- Prefer the simplest design that handles the cases at hand. If a change needs more than about 150 new lines,
+  stop and describe your plan to the user first.
 - After each change, run `cargo build` and fix every error and warning before moving on.
+- Tests must call the code under test, not check constants. Run `cargo test` before committing.
 - Never run `cargo build --release`. The harness you are running is `target\release\harness.exe`, and Windows
   locks a running program, so the build fails. Debug builds go to `target\debug\harness.exe`.
 - Test in plain mode by piping input in, for example:
