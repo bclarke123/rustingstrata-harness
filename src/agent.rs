@@ -2,11 +2,13 @@
 //! and reports everything to the frontend as `Ev` events. The frontend sends `ToAgent` messages.
 
 use crate::Res;
+use crate::shell::Shell;
 use crate::todo;
 use crate::tools::{self, ToolCall, Ui};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -50,6 +52,27 @@ pub struct Config {
     pub cwd: PathBuf,
     /// Run after every round that changes files, such as `cargo build`.
     pub check: Option<String>,
+    /// The shell behind run_shell.
+    pub shell: Shell,
+    /// Sent as `Authorization: Bearer KEY`, for a server started with --api-key.
+    pub api_key: Option<String>,
+}
+
+impl Config {
+    /// A POST to the server, with the API key when there is one.
+    pub fn post(&self, path: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+        let req = ureq::post(&format!("{}{path}", self.url)).header("Content-Type", "application/json");
+        match &self.api_key {
+            Some(key) => req.header("Authorization", &format!("Bearer {key}")),
+            None => req,
+        }
+    }
+
+    /// Whether the server runs on this machine, judging by its address.
+    pub fn local_server(&self) -> bool {
+        let host = self.url.split("://").nth(1).unwrap_or(&self.url);
+        ["127.0.0.1", "localhost", "[::1]"].iter().any(|h| host.starts_with(h))
+    }
 }
 
 /// What the server and machine told us at startup.
@@ -255,7 +278,7 @@ impl Agent {
     fn run_check(&mut self) -> Option<String> {
         let cmd = self.cfg.check.clone()?;
         self.send(Ev::ToolCall(format!("check: {cmd}")));
-        let out = tools::run_shell(&self.cfg.cwd, &cmd, CHECK_TIMEOUT).unwrap_or_else(|e| format!("could not run it: {e}"));
+        let out = self.cfg.shell.run(&self.cfg.cwd, &cmd, CHECK_TIMEOUT).unwrap_or_else(|e| format!("could not run it: {e}"));
         let (body, exit) = match out.trim_end().rsplit_once("\n[exit code ") {
             Some((body, code)) => (body.trim().to_string(), code.trim_end_matches(']').to_string()),
             None => (out.trim().to_string(), "unknown".into()),
@@ -294,7 +317,7 @@ impl Agent {
         let new_chars: usize = self.messages[self.known_len..].iter().map(|m| m.to_string().len()).sum();
         let mut tokens = self.known_tokens + new_chars as u64 / CHARS_PER_TOKEN;
         if self.known_len == 0 {
-            tokens += tools::specs().to_string().len() as u64 / CHARS_PER_TOKEN;
+            tokens += tools::specs(&self.cfg.shell).to_string().len() as u64 / CHARS_PER_TOKEN;
         }
         tokens
     }
@@ -360,9 +383,7 @@ impl Agent {
             "max_tokens": SUMMARY_TOKENS,
             "reasoning_effort": "none",
         });
-        let resp = ureq::post(&format!("{}/chat/completions", self.cfg.url))
-            .header("Content-Type", "application/json")
-            .send(body.to_string())?;
+        let resp = self.cfg.post("/chat/completions").send(body.to_string())?;
         let v: Value = serde_json::from_str(&resp.into_body().read_to_string()?)?;
         let summary = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
         if summary.is_empty() {
@@ -451,7 +472,7 @@ impl Agent {
                 } else if self.cancelled() {
                     "Not run: the user cancelled.".to_string()
                 } else {
-                    let outcome = if call.name == "todo" { self.set_plan(call) } else { tools::run(&self.cfg.cwd, call, &*self) };
+                    let outcome = if call.name == "todo" { self.set_plan(call) } else { tools::run(&self.cfg.cwd, &self.cfg.shell, call, &*self) };
                     log_call(call, &outcome);
                     match outcome {
                         Ok(s) => {
@@ -509,7 +530,7 @@ impl Agent {
         let mut body = json!({
             "model": self.cfg.model,
             "messages": self.messages,
-            "tools": tools::specs(),
+            "tools": tools::specs(&self.cfg.shell),
             "stream": true,
             "stream_options": {"include_usage": true},
             "max_tokens": self.reply_limit(),
@@ -535,9 +556,7 @@ impl Agent {
         } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
             body["thinking_budget"] = json!(budget);
         }
-        let resp = ureq::post(&format!("{}/chat/completions", self.cfg.url))
-            .header("Content-Type", "application/json")
-            .send(body.to_string())?;
+        let resp = self.cfg.post("/chat/completions").send(body.to_string())?;
 
         let mut reply = Reply::default();
         for line in BufReader::new(resp.into_body().into_reader()).lines() {
@@ -627,16 +646,44 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     values.iter().fold(template.to_string(), |s, (k, v)| s.replace(&format!("{{{k}}}"), v))
 }
 
+/// This computer's name, for the prompt.
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "the user's computer".into())
+}
+
+fn os_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
 fn prompt_values(cfg: &Config, info: &ServerInfo) -> Vec<(&'static str, String)> {
-    let gpu = info.gpu.as_deref().map(|g| format!(" on its {g} GPU")).unwrap_or_default();
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "the user's PC".into());
+    let host = host_name();
+    let os = os_name();
+    // The GPU name comes from this machine, so it only describes the server when the server is here too.
+    let gpu = info.gpu.as_deref().filter(|_| cfg.local_server()).map(|g| format!(" on its {g} GPU")).unwrap_or_default();
+    let place = if cfg.local_server() {
+        format!("You run on {host}, the user's own {os} computer, served by RustingStrata, a local inference engine, at {}{gpu}.", cfg.url)
+    } else {
+        format!(
+            "You are served by RustingStrata, a local inference engine, at {}, a computer on the user's own network. \
+Your tools work on {host}, the user's {os} computer, where the files are.",
+            cfg.url
+        )
+    };
     let ctx = if info.max_ctx > 0 { format!("{} tokens", info.max_ctx) } else { "a fixed number of tokens".into() };
     let reply = if info.max_ctx > 0 { MAX_TOKENS.min(info.max_ctx / 4) } else { MAX_TOKENS };
     vec![
         ("model", info.model.clone()),
-        ("host", host),
-        ("url", cfg.url.clone()),
-        ("gpu", gpu),
+        ("place", place),
+        ("shell", cfg.shell.prompt_note().to_string()),
         ("date", today()),
         ("cwd", cfg.cwd.display().to_string()),
         ("reply", reply.to_string()),
@@ -699,7 +746,14 @@ mod tests {
     /// A typo in prompt.md, like {modle}, would otherwise reach the model as literal text.
     #[test]
     fn prompt_placeholders_are_all_filled() {
-        let cfg = Config { url: "http://x/v1".into(), model: "m".into(), cwd: PathBuf::from("."), check: None };
+        let cfg = Config {
+            url: "http://x/v1".into(),
+            model: "m".into(),
+            cwd: PathBuf::from("."),
+            check: None,
+            shell: Shell::PowerShell,
+            api_key: None,
+        };
         let info = ServerInfo { model: "TestModel".into(), max_ctx: 1000, gpu: None };
         let values = prompt_values(&cfg, &info);
         let known: Vec<&str> = values.iter().map(|(k, _)| *k).collect();
@@ -710,6 +764,7 @@ mod tests {
                 assert!(known.contains(&word), "prompt.md uses {{{word}}}, which prompt_values doesn't fill in");
             }
         }
-        assert!(fill(PROMPT, &values).starts_with("You are TestModel"));
+        let prompt = fill(PROMPT, &values);
+        assert!(prompt.starts_with("You are TestModel") && prompt.contains("on the user's own network"), "{prompt}");
     }
 }

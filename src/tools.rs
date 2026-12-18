@@ -3,12 +3,10 @@
 use crate::Res;
 use crate::agent::Ev;
 use crate::edit;
+use crate::shell::Shell;
 use serde_json::{Value, json};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Longest tool result sent back to the model, in bytes.
 const MAX_RESULT: usize = 30_000;
@@ -31,7 +29,7 @@ pub trait Ui {
     fn approve(&self) -> Option<String>;
 }
 
-pub fn specs() -> Value {
+pub fn specs(shell: &Shell) -> Value {
     let edits_prop = json!({
         "type": "array",
         "items": {
@@ -53,10 +51,7 @@ pub fn specs() -> Value {
     };
     json!([
         f("run_shell",
-          "Run a Windows PowerShell 5.1 command in the working directory and return its output and exit code. \
-           The user approves each command. PowerShell is not bash: there is no && or || (use `a; if ($?) { b }`), \
-           no < or << (pipe with Get-Content), and environment variables are $env:NAME. Put literal text in \
-           single quotes. To create or change files, use write_file and edit_file rather than shell commands.",
+          shell.tool_description(),
           json!({"command": {"type": "string"},
                  "timeout_secs": {"type": "integer", "description": "Default 120, at most 600."}}),
           &["command"]),
@@ -119,7 +114,7 @@ pub fn specs() -> Value {
     ])
 }
 
-pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
+pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
     let raw = if call.args.trim().is_empty() { "{}" } else { &call.args };
     let mut args: Value = serde_json::from_str(raw).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
     if !args.is_object() {
@@ -144,7 +139,7 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
             if let Some(no) = ui.approve() {
                 return Ok(no);
             }
-            let out = run_shell(cwd, &cmd, Duration::from_secs(secs))?;
+            let out = shell.run(cwd, &cmd, Duration::from_secs(secs))?;
             ui.show(Ev::ToolOutput(preview(&out, 15)));
             Ok(out)
         }
@@ -419,86 +414,6 @@ fn human_size(n: u64) -> String {
     }
 }
 
-/// Mistakes PowerShell reports in its own words, and what to do instead.
-const SHELL_HINTS: &[(&str, &str)] = &[
-    ("is not a valid statement separator", "PowerShell 5.1 has no && or ||. Use `a; b`, or `a; if ($?) { b }` to run b only if a worked."),
-    ("The '<' operator is reserved", "PowerShell has no < redirection or << here-documents. Pipe with `Get-Content f | cmd`, or write text with write_file."),
-    ("is not recognized as the name of a cmdlet", "No such command in PowerShell 5.1. Equivalents: grep → the grep tool or Select-String; touch → New-Item; rm -rf → Remove-Item -Recurse -Force; which → Get-Command; export X=1 → $env:X = '1'."),
-    ("Missing argument in parameter list", "Check the quoting: use single quotes for literal text, and double quotes only where $variables should expand."),
-];
-
-pub fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> Res<String> {
-    // PowerShell 5.1 writes the OEM code page to a pipe unless told otherwise, and progress bars as noise on stderr.
-    let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n{cmd}");
-    // -EncodedCommand passes the script as base64 UTF-16. With -Command, Windows' command-line parsing
-    // strips or mangles the script's double quotes before PowerShell sees them.
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let encoded = base64(&utf16);
-    if encoded.len() > 30_000 {
-        return Err("the command is too long for one shell call; write a script with write_file and run that".into());
-    }
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let drain = |mut r: Box<dyn Read + Send>| {
-        thread::spawn(move || {
-            let mut b = Vec::new();
-            r.read_to_end(&mut b).ok();
-            b
-        })
-    };
-    let out = drain(Box::new(child.stdout.take().unwrap()));
-    let err = drain(Box::new(child.stderr.take().unwrap()));
-
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
-        }
-        if start.elapsed() > timeout {
-            // Kill the whole tree: PowerShell's own children would otherwise keep running.
-            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output();
-            child.kill().ok();
-            child.wait().ok();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    let Some(status) = status else {
-        return Ok(format!("timed out after {}s and was stopped", timeout.as_secs()));
-    };
-    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
-    if !stderr.trim().is_empty() {
-        text.push_str("\n[stderr]\n");
-        text.push_str(&stderr);
-    }
-    for (needle, hint) in SHELL_HINTS {
-        if text.contains(needle) {
-            text.push_str(&format!("\n[hint] {hint}"));
-        }
-    }
-    text.push_str(&format!("\n[exit code {}]", status.code().unwrap_or(-1)));
-    Ok(text)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = |i: usize| *chunk.get(i).unwrap_or(&0) as u32;
-        let n = b(0) << 16 | b(1) << 8 | b(2);
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { TABLE[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
-        }
-    }
-    out
-}
-
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() { p } else { cwd.join(p) }
@@ -534,6 +449,10 @@ pub fn truncate(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_shell() -> Shell {
+        Shell::pick(None).unwrap()
+    }
+
     /// Approves everything and shows nothing.
     struct Yes;
     impl Ui for Yes {
@@ -551,7 +470,7 @@ mod tests {
         let mut args = args;
         args["path"] = json!("f.txt");
         let call = ToolCall { id: "1".into(), name: "edit_file".into(), args: args.to_string() };
-        let result = run(&dir, &call, &Yes);
+        let result = run(&dir, &test_shell(), &call, &Yes);
         let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         (result, after)
@@ -563,7 +482,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.txt"), "a b c").unwrap();
         let call = ToolCall { id: "1".into(), name: "edit_file".into(), args: args.to_string() };
-        let result = run(&dir, &call, &Yes);
+        let result = run(&dir, &test_shell(), &call, &Yes);
         let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         (result, after)
@@ -600,31 +519,10 @@ mod tests {
     }
 
     #[test]
-    fn base64_matches_known_values() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
     fn crlf_file_keeps_crlf() {
         let (r, after) = edit("crlf", "a\r\nb\r\nc\r\n", json!({"old_string": "a\nb", "new_string": "x\ny"}));
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(after, "x\r\ny\r\nc\r\n");
-    }
-
-    #[test]
-    fn shell_keeps_double_quotes() {
-        let out = run_shell(&std::env::temp_dir(), r#"Write-Output 'say "hi" now'"#, Duration::from_secs(60)).unwrap();
-        assert!(out.contains(r#"say "hi" now"#), "{out}");
-    }
-
-    #[test]
-    fn shell_hints_at_double_ampersand() {
-        let out = run_shell(&std::env::temp_dir(), "echo a && echo b", Duration::from_secs(60)).unwrap();
-        assert!(out.contains("[hint] PowerShell 5.1 has no &&"), "{out}");
     }
 
     #[test]
@@ -634,7 +532,7 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "fn one() {}\nfn Two() {}\n").unwrap();
         std::fs::write(dir.join("notes.txt"), "two\n").unwrap();
         let call = |args: Value| {
-            run(&dir, &ToolCall { id: "1".into(), name: "grep".into(), args: args.to_string() }, &Yes).unwrap()
+            run(&dir, &test_shell(), &ToolCall { id: "1".into(), name: "grep".into(), args: args.to_string() }, &Yes).unwrap()
         };
         assert_eq!(call(json!({"pattern": "two", "ignore_case": true, "glob": "src/*.rs"})), "src/a.rs:2: fn Two() {}");
         assert_eq!(call(json!({"pattern": "nothing"})), "no matches");

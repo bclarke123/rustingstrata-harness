@@ -8,6 +8,7 @@ mod edit;
 mod md;
 mod plain;
 mod server;
+mod shell;
 mod todo;
 mod tools;
 mod tui;
@@ -31,7 +32,9 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
   --ctx N       act as if the context window were N tokens (compacts sooner; for testing)
   --check [CMD] after each step that changes files, run CMD and show the model the result
                 (off by default; --check alone runs cargo build in a Rust project)
-  --no-preserve don't send earlier reasoning back to the model (sent by default)";
+  --no-preserve don't send earlier reasoning back to the model (sent by default)
+  --shell NAME  bash or powershell for run_shell (default: bash; on Windows, Git Bash)
+  --api-key KEY sent to the server as a bearer token (or set HARNESS_API_KEY)";
 
 struct Opts {
     cfg: Config,
@@ -50,12 +53,12 @@ fn main() {
         std::process::exit(2);
     });
     if opts.serve {
-        if let Err(e) = server::ensure_running(&opts.cfg.url) {
+        if let Err(e) = server::ensure_running(&opts.cfg.url, opts.cfg.api_key.as_deref(), opts.cfg.local_server()) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
     }
-    let mut info = server::info(&opts.cfg.url);
+    let mut info = server::info(&opts.cfg.url, opts.cfg.api_key.as_deref());
     if let Some(n) = opts.ctx {
         info.max_ctx = if info.max_ctx > 0 { n.min(info.max_ctx) } else { n };
     }
@@ -87,6 +90,8 @@ fn parse_args() -> Res<Opts> {
             model: "local".into(),
             cwd: std::env::current_dir()?,
             check: None,
+            shell: shell::Shell::PowerShell, // replaced below, once --shell is known
+            api_key: std::env::var("HARNESS_API_KEY").ok().filter(|k| !k.is_empty()),
         },
         think: false,
         think_budget: agent::DEFAULT_THINK_BUDGET,
@@ -98,6 +103,7 @@ fn parse_args() -> Res<Opts> {
     };
     // None: no check. Some(None): --check alone, so the default for the project. Some(Some(cmd)): --check CMD.
     let mut check: Option<Option<String>> = None;
+    let mut shell_choice: Option<String> = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         // --check takes an optional command.
@@ -127,6 +133,8 @@ fn parse_args() -> Res<Opts> {
             "--yolo" => opts.yolo = true,
             "--plain" => opts.plain = true,
             "--no-serve" => opts.serve = false,
+            "--shell" => shell_choice = Some(value()?),
+            "--api-key" => opts.cfg.api_key = Some(value()?),
             "--no-preserve" => opts.preserve = false,
             "--ctx" => opts.ctx = Some(value()?.parse().map_err(|_| "--ctx needs a number of tokens")?),
             "-h" | "--help" => {
@@ -144,5 +152,6 @@ fn parse_args() -> Res<Opts> {
         Some(None) => return Err("--check needs a command here: there is no Cargo.toml to default to cargo build".into()),
         None => None,
     };
+    opts.cfg.shell = shell::Shell::pick(shell_choice.as_deref())?;
     Ok(opts)
 }

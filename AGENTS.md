@@ -23,7 +23,8 @@ To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle 
 
 ## Working rules
 
-- Never change files with run_shell. PowerShell's file writing adds a byte-order mark and mangles escapes. If
+- Never change files with run_shell (sed -i, echo >, PowerShell): shell edits are easy to get subtly wrong, and
+  they skip the diff the user reviews. If
   edit_file keeps failing, read its error (it shows the nearest lines in the file) and copy old_string from there.
 - Change files in small steps with edit_file. Do not rewrite a whole file with write_file: a long reply gets cut
   off at the output limit and the change is lost.
@@ -35,7 +36,7 @@ To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle 
 - Never run `cargo build --release`. The harness you are running is `target\release\harness.exe`, and Windows
   locks a running program, so the build fails. Debug builds go to `target\debug\harness.exe`.
 - Test in plain mode by piping input in, for example:
-  `"list the files here`n/quit" | .\target\debug\harness.exe --plain --no-serve --yolo`
+  `printf 'list the files here\n/quit\n' | ./target/debug/harness.exe --plain --no-serve --yolo`
   `--ctx 6000` makes it act as if the context were small, to test compaction.
   The TUI needs a real terminal and cannot be tested through run_shell; tell the user what to check instead.
 - This folder is a git repository. When a change builds and works, commit it:

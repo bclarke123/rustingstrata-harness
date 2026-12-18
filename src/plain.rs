@@ -1,5 +1,5 @@
 //! Line-based frontend, used when input is piped or with --plain. Handy for scripted tests:
-//!   "what is 2+2?`n/quit" | .\target\debug\harness.exe --plain
+//!   printf 'what is 2+2?\n/quit\n' | ./target/debug/harness.exe --plain
 
 use crate::Res;
 use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};

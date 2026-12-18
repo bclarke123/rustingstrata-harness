@@ -46,6 +46,8 @@ If RustingStrata isn't already running, harness starts it automatically. With `-
 | `--ctx N` | Act as if the context window were N tokens (for testing compaction) |
 | `--check [CMD]` | Run a check after file changes (off by default; alone, `cargo build` in a Rust project) |
 | `--no-preserve` | Don't send earlier reasoning back to the model |
+| `--shell NAME` | `bash` (default; Git Bash on Windows) or `powershell` for the model's shell commands |
+| `--api-key KEY` | Sent to the server as a bearer token; or set `HARNESS_API_KEY` |
 
 ## Tools
 
@@ -73,8 +75,8 @@ The agent has eight tools it can call:
 
 Pipe input for scripted testing:
 
-```powershell
-"list the files here`n/quit" | .\target\debug\harness.exe --plain --no-serve --yolo
+```bash
+printf 'list the files here\n/quit\n' | ./target/debug/harness.exe --plain --no-serve --yolo
 ```
 
 Use `--ctx 6000` to simulate a small context window and test compaction.

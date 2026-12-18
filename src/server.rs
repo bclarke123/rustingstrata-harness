@@ -20,24 +20,43 @@ fn base(url: &str) -> &str {
     url.trim_end_matches('/').trim_end_matches("/v1")
 }
 
-fn get_json(url: &str) -> Option<Value> {
-    let body = ureq::get(url).call().ok()?.into_body().read_to_string().ok()?;
-    serde_json::from_str(&body).ok()
+/// Why a request to the server failed.
+#[derive(Debug, PartialEq)]
+enum Fail {
+    /// Nothing answered: no server at that address.
+    Unreachable,
+    /// A server answered with this HTTP status.
+    Status(u16),
+    /// A server answered, but not with JSON.
+    Garbled,
 }
 
-fn health(url: &str) -> Option<Value> {
-    get_json(&format!("{}/health", base(url)))
+fn get_json(url: &str, key: Option<&str>) -> Result<Value, Fail> {
+    let mut req = ureq::get(url);
+    if let Some(key) = key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    match req.call() {
+        Ok(resp) => resp.into_body().read_to_string().ok().and_then(|b| serde_json::from_str(&b).ok()).ok_or(Fail::Garbled),
+        Err(ureq::Error::StatusCode(code)) => Err(Fail::Status(code)),
+        Err(_) => Err(Fail::Unreachable),
+    }
 }
 
-fn ready(url: &str) -> bool {
-    health(url).is_some_and(|h| h["status"] == "ok")
+fn health(url: &str, key: Option<&str>) -> Result<Value, Fail> {
+    get_json(&format!("{}/health", base(url)), key)
 }
 
-pub fn info(url: &str) -> ServerInfo {
-    let model = get_json(&format!("{url}/models"))
+fn ready(url: &str, key: Option<&str>) -> bool {
+    health(url, key).is_ok_and(|h| h["status"] == "ok")
+}
+
+pub fn info(url: &str, key: Option<&str>) -> ServerInfo {
+    let model = get_json(&format!("{url}/models"), key)
+        .ok()
         .and_then(|v| v["data"][0]["id"].as_str().map(String::from))
         .unwrap_or_else(|| "local model".into());
-    let max_ctx = health(url).and_then(|h| h["max_context"].as_u64()).unwrap_or(0);
+    let max_ctx = health(url, key).ok().and_then(|h| h["max_context"].as_u64()).unwrap_or(0);
     ServerInfo { model, max_ctx, gpu: gpu_name() }
 }
 
@@ -47,14 +66,27 @@ fn gpu_name() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Returns once the server answers /health with "ok", starting RustingStrata first if nothing answers.
-pub fn ensure_running(url: &str) -> Res<()> {
-    if ready(url) {
-        return Ok(());
-    }
-    if health(url).is_some() {
-        println!("the server at {url} is still loading");
-        return wait(url, None);
+/// Returns once the server answers /health with "ok". When nothing answers and the address is this machine,
+/// starts RustingStrata first.
+pub fn ensure_running(url: &str, key: Option<&str>, local: bool) -> Res<()> {
+    match health(url, key) {
+        Ok(h) if h["status"] == "ok" => return Ok(()),
+        Ok(_) => {
+            println!("the server at {url} is still loading");
+            return wait(url, key, None);
+        }
+        Err(Fail::Status(401 | 403)) => {
+            return Err(format!(
+                "the server at {url} refused the request: it needs an API key. Pass --api-key KEY or set HARNESS_API_KEY."
+            )
+            .into());
+        }
+        Err(Fail::Status(code)) => return Err(format!("the server at {url} answered /health with HTTP {code}").into()),
+        Err(Fail::Garbled) => return Err(format!("something at {url} answered, but it isn't a RustingStrata server").into()),
+        Err(Fail::Unreachable) if !local => {
+            return Err(format!("nothing answers at {url}. Start the server on that computer, or check --url.").into());
+        }
+        Err(Fail::Unreachable) => {}
     }
     let exe = PathBuf::from(std::env::var("HARNESS_STRATA").unwrap_or_else(|_| STRATA_EXE.into()));
     let preset = std::env::var("HARNESS_PRESET").unwrap_or_else(|_| STRATA_PRESET.into());
@@ -92,10 +124,10 @@ pub fn ensure_running(url: &str) -> Res<()> {
     }
     let child = cmd.spawn()?;
     println!("started RustingStrata (pid {}); its log is {}", child.id(), log_path.display());
-    wait(url, Some(child))
+    wait(url, key, Some(child))
 }
 
-fn wait(url: &str, mut child: Option<Child>) -> Res<()> {
+fn wait(url: &str, key: Option<&str>, mut child: Option<Child>) -> Res<()> {
     let start = Instant::now();
     print!("loading the model");
     while start.elapsed() < LOAD_TIMEOUT {
@@ -105,7 +137,7 @@ fn wait(url: &str, mut child: Option<Child>) -> Res<()> {
                 return Err(format!("RustingStrata stopped while loading ({status}); see its log").into());
             }
         }
-        if ready(url) {
+        if ready(url, key) {
             println!(" ready after {}s", start.elapsed().as_secs());
             return Ok(());
         }
