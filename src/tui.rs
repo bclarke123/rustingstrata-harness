@@ -529,38 +529,42 @@ impl App<'_> {
         let width = inner.width as usize;
         let input_text: String = self.input.iter().collect();
 
-        // Calculate cursor line from cursor position and input width.
+        // Calculate cursor visual line and column from cursor character position.
         let mut cursor_line = 0;
         let mut cursor_col = 0;
-        let mut chars_seen = 0;
+        let mut found = false;
         for line in input_text.split('\n') {
-            let wraps = if width > 0 {
-                let mut count = 0;
-                for _c in line.chars() {
-                    count += 1;
-                    if count > width { count = 1; }
-                }
-                count
+            let visual_lines = if width > 0 {
+                ((line.chars().count() + width - 1) / width).max(1)
             } else {
-                0
+                1
             };
-            let segs = (wraps / width).max(1);
-            for _ in 0..segs {
-                let seg_end = chars_seen + width.min(line.len());
-                if self.cursor <= seg_end {
-                    cursor_col = self.cursor - chars_seen;
-                    break;
+            if !found {
+                let mut chars_in_line = 0;
+                for v in 0..visual_lines {
+                    let seg_end = chars_in_line + width.min(line.len() - chars_in_line);
+                    if self.cursor <= seg_end {
+                        cursor_line += v;
+                        cursor_col = self.cursor - chars_in_line;
+                        found = true;
+                        break;
+                    }
+                    chars_in_line = seg_end;
                 }
-                chars_seen += width;
+                if !found {
+                    cursor_line += visual_lines;
+                }
+            } else {
+                cursor_line += visual_lines;
             }
-            if self.cursor <= chars_seen {
-                break;
-            }
-            cursor_line += 1;
+        }
+        if !found {
+            cursor_line = 0;
+            cursor_col = 0;
         }
 
-        // Visible text: start from cursor line, show up to inner.height lines.
-        let lines: Vec<&str> = input_text.split('\n').skip(cursor_line).take(inner.height as usize).collect();
+        // Visible text: show all lines, paragraph handles wrapping to fit area.
+        let lines: Vec<&str> = input_text.split('\n').collect();
         let visible: String = lines.join("\n");
 
         // Build styled lines for the paragraph.
