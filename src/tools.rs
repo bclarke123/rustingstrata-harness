@@ -114,25 +114,15 @@ pub fn specs(shell: &Shell) -> Value {
                                      "required": ["text", "status"]}}}),
           &["items"]),
         f("subagent",
-          "Spawn a new subagent with its own context window and conversation. The subagent runs independently \
-           and you communicate with it via subagent_send. It stops automatically when it says [DONE] or when \
-           you kill it. Use it to delegate a task to a fresh context.",
-          json!({"task": {"type": "string", "description": "The task to give the subagent."}}),
-          &["task"]),
-        f("subagent_send",
-          "Send a message to a running subagent. The subagent will continue working on the task with the \
-           new message. Check its output with subagent_status.",
-          json!({"id": {"type": "string", "description": "The subagent id."},
-                 "message": {"type": "string", "description": "The message to send."}}),
-          &["id", "message"]),
-        f("subagent_status",
-          "Check the status of a subagent. Returns whether it is running or done.",
-          json!({"id": {"type": "string", "description": "The subagent id."}}),
-          &["id"]),
-        f("subagent_kill",
-          "Kill a running subagent. It will stop immediately and you will receive a [killed] result.",
-          json!({"id": {"type": "string", "description": "The subagent id."}}),
-          &["id"]),
+          "Spawn, send to, check, or kill a subagent. Use command \"spawn\" to create one (with \"task\"); \
+           \"send\" to send it a message (with \"id\" and \"message\"); \"status\" to check if it is still running \
+           (with \"id\"); \"kill\" to terminate it (with \"id\").",
+          json!({"command": {"type": "string", "enum": ["spawn", "send", "status", "kill"],
+                             "description": "Action: spawn, send, status, or kill."},
+                 "id": {"type": "string", "description": "The subagent id (required for send/status/kill)."},
+                 "task": {"type": "string", "description": "The task for a new subagent (required for spawn)."},
+                 "message": {"type": "string", "description": "The message to send (required for send)."}}),
+          &[]),
     ])
 }
 
@@ -376,30 +366,36 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             Ok(out)
         }
         "subagent" => {
-            let task = s("task")?;
-            let id = format!("s{}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-            ui.show(Ev::Notice(format!("spawning subagent {id} …")));
-            ui.send_to_agent(ToAgent::SubagentSpawn(id.clone(), task))?;
-            Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
-        }
-        "subagent_send" => {
-            let id = s("id")?;
-            let message = s("message")?;
-            ui.show(Ev::Notice(format!("sending to subagent {id} …")));
-            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), message))?;
-            Ok(format!("Message sent to subagent {id}"))
-        }
-        "subagent_status" => {
-            let id = s("id")?;
-            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), "[status]".to_string()))?;
-            Ok(format!("Subagent {id} status: running (use subagent_kill to terminate)."))
-        }
-        "subagent_kill" => {
-            let id = s("id")?;
-            ui.show(Ev::Notice(format!("killing subagent {id} …")));
-            ui.send_to_agent(ToAgent::SubagentKill(id))?;
-            Ok("Subagent killed.".to_string())
+            let command = args["command"].as_str().unwrap_or("spawn");
+            match command {
+                "spawn" => {
+                    let task = s("task")?;
+                    let id = format!("s{}", std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+                    ui.show(Ev::Notice(format!("spawning subagent {id} …")));
+                    ui.send_to_agent(ToAgent::SubagentSpawn(id.clone(), task))?;
+                    Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
+                }
+                "send" => {
+                    let id = s("id")?;
+                    let message = s("message")?;
+                    ui.show(Ev::Notice(format!("sending to subagent {id} …")));
+                    ui.send_to_agent(ToAgent::SubagentSend(id.clone(), message))?;
+                    Ok(format!("Message sent to subagent {id}"))
+                }
+                "status" => {
+                    let id = s("id")?;
+                    ui.send_to_agent(ToAgent::SubagentSend(id.clone(), "[status]".to_string()))?;
+                    Ok(format!("Subagent {id} status: running (use subagent_kill to terminate)."))
+                }
+                "kill" => {
+                    let id = s("id")?;
+                    ui.show(Ev::Notice(format!("killing subagent {id} …")));
+                    ui.send_to_agent(ToAgent::SubagentKill(id))?;
+                    Ok("Subagent killed.".to_string())
+                }
+                other => Err(format!("unknown subagent command '{other}'").into()),
+            }
         }
         other => Err(format!("unknown tool '{other}'").into()),
     }
