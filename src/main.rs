@@ -29,12 +29,14 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
   --no-serve    do not start RustingStrata if the server is not running
   --ctx N       act as if the context window were N tokens (compacts sooner; for testing)
   --check CMD   command run after each step that changes files (default: cargo build, when there is a Cargo.toml)
-  --no-check    no automatic check";
+  --no-check    no automatic check
+  --no-preserve don't send earlier reasoning back to the model (sent by default)";
 
 struct Opts {
     cfg: Config,
     think: bool,
     think_budget: u64,
+    preserve: bool,
     yolo: bool,
     plain: bool,
     serve: bool,
@@ -59,6 +61,7 @@ fn main() {
     let shared = Arc::new(Shared {
         think: AtomicBool::new(opts.think),
         think_budget: AtomicU64::new(opts.think_budget),
+        preserve: AtomicBool::new(opts.preserve),
         yolo: AtomicBool::new(opts.yolo),
         cancel: AtomicBool::new(false),
     });
@@ -86,6 +89,7 @@ fn parse_args() -> Res<Opts> {
         },
         think: false,
         think_budget: agent::DEFAULT_THINK_BUDGET,
+        preserve: true,
         yolo: false,
         plain: false,
         serve: true,
@@ -119,6 +123,7 @@ fn parse_args() -> Res<Opts> {
             "--no-serve" => opts.serve = false,
             "--check" => check = Some(value()?),
             "--no-check" => no_check = true,
+            "--no-preserve" => opts.preserve = false,
             "--ctx" => opts.ctx = Some(value()?.parse().map_err(|_| "--ctx needs a number of tokens")?),
             "-h" | "--help" => {
                 println!("{USAGE}");

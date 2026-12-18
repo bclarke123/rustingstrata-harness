@@ -22,6 +22,7 @@ const HELP: &str = "Enter sends (also while it works: the model sees it after it
 PgUp/PgDn scroll · Ctrl+End jumps to the bottom · Ctrl+R shows or folds reasoning
 Esc cancels the current reply · Ctrl+C cancels, or quits when idle
 /think toggles reasoning · /think N caps it at N tokens per reply (0 = no cap) · /yolo auto-approve on/off
+/preserve toggles sending earlier reasoning back to the model
 /reset new conversation · /compact summarise to free context · /help · /quit";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -286,7 +287,7 @@ impl App<'_> {
                 if text.starts_with('/') {
                     // Settings can change mid-turn; anything else waits for the turn to end.
                     let name = text.split_whitespace().next().unwrap_or("");
-                    if matches!(name, "/think" | "/yolo" | "/help") {
+                    if matches!(name, "/think" | "/yolo" | "/preserve" | "/help") {
                         return self.command(&text);
                     }
                     return self.push(Kind::Warn, format!("{name} works once the current reply is done"));
@@ -348,6 +349,11 @@ impl App<'_> {
                 let on = !self.shared.yolo.load(Relaxed);
                 self.shared.yolo.store(on, Relaxed);
                 self.push(Kind::Info, format!("auto-approve {}", if on { "on" } else { "off" }));
+            }
+            "/preserve" => {
+                let on = !self.shared.preserve.load(Relaxed);
+                self.shared.preserve.store(on, Relaxed);
+                self.push(Kind::Info, format!("earlier reasoning {} sent back to the model", if on { "is" } else { "is not" }));
             }
             "/compact" => {
                 self.state = State::Busy;

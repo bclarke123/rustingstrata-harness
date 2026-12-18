@@ -68,6 +68,12 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                 out.line(DIM, &format!("auto-approve {}", if on { "on" } else { "off" }));
                 continue;
             }
+            "/preserve" => {
+                let on = !shared.preserve.load(Relaxed);
+                shared.preserve.store(on, Relaxed);
+                out.line(DIM, &format!("preserve reasoning {}", if on { "on" } else { "off" }));
+                continue;
+            }
             _ => {}
         }
         if let Some(arg) = input.strip_prefix("/think").filter(|r| r.is_empty() || r.starts_with(' ')) {

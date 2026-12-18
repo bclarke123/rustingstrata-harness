@@ -64,6 +64,8 @@ pub struct Shared {
     pub think: AtomicBool,
     /// Most reasoning tokens per reply; the server then ends the thinking. 0 means no limit.
     pub think_budget: AtomicU64,
+    /// Send each reply's reasoning back with it (Qwen3.6's "preserve thinking").
+    pub preserve: AtomicBool,
     pub yolo: AtomicBool,
     pub cancel: AtomicBool,
 }
@@ -188,6 +190,7 @@ struct Agent {
 #[derive(Default)]
 struct Reply {
     content: String,
+    reasoning: String,
     calls: Vec<ToolCall>,
     finish: String,
     usage: Value,
@@ -299,11 +302,14 @@ impl Agent {
         }
         let before = self.estimate();
 
-        // Stage 1: shrink old tool results, which are most of a long session and cheap to redo.
+        // Stage 1: drop old reasoning and shrink old tool results: most of a long session, and cheap to lose.
         if !force {
             let keep_from = self.messages.len().saturating_sub(KEEP_RECENT).max(1);
             let mut shrunk = 0;
             for m in &mut self.messages[1..keep_from] {
+                if let Some(obj) = m.as_object_mut() {
+                    shrunk += obj.remove("reasoning_content").is_some() as usize;
+                }
                 let long = m["content"].as_str().is_some_and(|c| c.len() > 600);
                 if m["role"] == "tool" && long {
                     m["content"] = json!("[output removed to save context; run the tool again if you need it]");
@@ -313,7 +319,7 @@ impl Agent {
             if shrunk > 0 {
                 self.forget_count();
                 self.send(Ev::Notice(format!(
-                    "context: removed {shrunk} old tool results (~{} → ~{} tokens)",
+                    "context: removed {shrunk} old tool results and reasoning (~{} → ~{} tokens)",
                     before,
                     self.estimate()
                 )));
@@ -371,6 +377,11 @@ impl Agent {
             let usage = (reply.usage["prompt_tokens"].as_u64(), reply.usage["completion_tokens"].as_u64());
 
             let mut msg = json!({"role": "assistant", "content": reply.content});
+            // Qwen3.6 is trained to use its earlier reasoning. Sending it back also keeps the history identical
+            // to what the server has cached, so it doesn't reprocess everything after the first dropped block.
+            if self.shared.preserve.load(Relaxed) && !reply.reasoning.is_empty() {
+                msg["reasoning_content"] = json!(reply.reasoning);
+            }
             if !reply.calls.is_empty() {
                 msg["tool_calls"] = reply
                     .calls
@@ -473,6 +484,7 @@ impl Agent {
         body["top_k"] = json!(20);
         body["min_p"] = json!(0.0);
         body["presence_penalty"] = json!(0.0);
+        body["chat_template_kwargs"] = json!({"preserve_thinking": self.shared.preserve.load(Relaxed)});
         if !self.shared.think.load(Relaxed) {
             body["reasoning_effort"] = json!("none");
         } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
@@ -508,6 +520,7 @@ impl Agent {
             }
             let delta = &choice["delta"];
             if let Some(r) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                reply.reasoning.push_str(r);
                 self.send(Ev::Reasoning(r.to_string()));
             }
             if let Some(t) = delta["content"].as_str().filter(|s| !s.is_empty()) {
