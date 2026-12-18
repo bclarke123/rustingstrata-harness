@@ -422,7 +422,12 @@ impl App<'_> {
                 let header = if live {
                     format!("▾ thinking · {} tokens", e.tokens)
                 } else {
-                    format!("▸ thought for {} tokens · Ctrl+R shows", e.tokens)
+                    let last = e.text.lines().last().unwrap_or("").trim();
+                    if last.is_empty() {
+                        format!("▸ thought · Ctrl+R shows")
+                    } else {
+                        format!("▸ {last} · Ctrl+R shows")
+                    }
                 };
                 out.push(Line::styled(header, style));
                 if live {
