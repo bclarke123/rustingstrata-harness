@@ -1,7 +1,7 @@
 //! The tools the model can call: their definitions (`specs`) and implementations (`run`).
 
 use crate::Res;
-use crate::agent::Ev;
+use crate::agent::{Ev, ToAgent};
 use crate::edit;
 use crate::shell::Shell;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub trait Ui {
     fn show(&self, ev: Ev);
     /// `None` means go ahead; `Some(text)` is the refusal to send back to the model.
     fn approve(&self) -> Option<String>;
+    /// Send a message to the agent thread. Returns `Err` if the channel is dead.
+    fn send_to_agent(&self, msg: ToAgent) -> Result<(), String>;
 }
 
 pub fn specs(shell: &Shell) -> Value {
@@ -111,6 +113,26 @@ pub fn specs(shell: &Shell) -> Value {
                                                     "status": {"type": "string", "enum": ["pending", "active", "done"]}},
                                      "required": ["text", "status"]}}}),
           &["items"]),
+        f("subagent",
+          "Spawn a new subagent with its own context window and conversation. The subagent runs independently \
+           and you communicate with it via subagent_send. It stops automatically when it says [DONE] or when \
+           you kill it. Use it to delegate a task to a fresh context.",
+          json!({"task": {"type": "string", "description": "The task to give the subagent."}}),
+          &["task"]),
+        f("subagent_send",
+          "Send a message to a running subagent. The subagent will continue working on the task with the \
+           new message. Check its output with subagent_status.",
+          json!({"id": {"type": "string", "description": "The subagent id."},
+                 "message": {"type": "string", "description": "The message to send."}}),
+          &["id", "message"]),
+        f("subagent_status",
+          "Check the status of a subagent. Returns whether it is running or done.",
+          json!({"id": {"type": "string", "description": "The subagent id."}}),
+          &["id"]),
+        f("subagent_kill",
+          "Kill a running subagent. It will stop immediately and you will receive a [killed] result.",
+          json!({"id": {"type": "string", "description": "The subagent id."}}),
+          &["id"]),
     ])
 }
 
@@ -353,6 +375,32 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             tree(&path, "", depth, &hide, &mut out, &mut count)?;
             Ok(out)
         }
+        "subagent" => {
+            let task = s("task")?;
+            let id = format!("s{}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            ui.show(Ev::Notice(format!("spawning subagent {id} …")));
+            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), task))?;
+            Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
+        }
+        "subagent_send" => {
+            let id = s("id")?;
+            let message = s("message")?;
+            ui.show(Ev::Notice(format!("sending to subagent {id} …")));
+            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), message))?;
+            Ok(format!("Message sent to subagent {id}"))
+        }
+        "subagent_status" => {
+            let id = s("id")?;
+            ui.send_to_agent(ToAgent::SubagentKill(id.clone()))?;
+            Ok(format!("Subagent {id} status: running (use subagent_kill to terminate)."))
+        }
+        "subagent_kill" => {
+            let id = s("id")?;
+            ui.show(Ev::Notice(format!("killing subagent {id} …")));
+            ui.send_to_agent(ToAgent::SubagentKill(id))?;
+            Ok("Subagent killed.".to_string())
+        }
         other => Err(format!("unknown tool '{other}'").into()),
     }
 }
@@ -459,6 +507,9 @@ mod tests {
         fn show(&self, _: Ev) {}
         fn approve(&self) -> Option<String> {
             None
+        }
+        fn send_to_agent(&self, _msg: ToAgent) -> Result<(), String> {
+            Err("not implemented in test".into())
         }
     }
 

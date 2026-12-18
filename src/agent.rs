@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Mutex;
 use std::thread;
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Model/tool round trips allowed for one user message.
@@ -120,6 +122,10 @@ pub enum ToAgent {
     Compact,
     /// The answer to `Ev::NeedApproval`: `None` allows, `Some(text)` is the refusal the model sees.
     Answer(Option<String>),
+    /// Send a message to a subagent by id.
+    SubagentSend(String, String),
+    /// Kill a subagent by id.
+    SubagentKill(String),
 }
 
 /// Agent → frontend.
@@ -138,6 +144,14 @@ pub enum Ev {
     TurnDone,
     /// The model's plan changed: one line per step, "[x] done", "[>] active", "[ ] pending".
     Todo(String),
+    /// A subagent was created with the given id.
+    SubagentNew(String),
+    /// A subagent sent a message (its output so far).
+    SubagentMessage { id: String, text: String },
+    /// A subagent finished with a result.
+    SubagentResult { id: String, result: String },
+    /// A subagent was killed.
+    SubagentKilled(String),
 }
 
 pub fn decline_with(text: &str) -> String {
@@ -162,6 +176,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
             queued: RefCell::new(Vec::new()),
             check_failure: None,
             plan: Vec::new(),
+            subagents: RefCell::new(HashMap::new()),
         };
         while let Ok(msg) = agent.rx.recv() {
             match msg {
@@ -193,6 +208,16 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
                     agent.known_len = 0;
                 }
                 ToAgent::Answer(_) => {}
+                ToAgent::SubagentSend(id, msg) => {
+                    if let Err(e) = agent.subagent_send(&id, &msg) {
+                        agent.send(Ev::Error(e.to_string()));
+                    }
+                }
+                ToAgent::SubagentKill(id) => {
+                    if let Err(e) = agent.subagent_kill(&id) {
+                        agent.send(Ev::Error(e.to_string()));
+                    }
+                }
             }
         }
     });
@@ -215,6 +240,8 @@ struct Agent {
     check_failure: Option<String>,
     /// The model's plan from the todo tool. It survives compaction, since it isn't part of `messages`.
     plan: Vec<todo::Item>,
+    /// Active subagents: id → (sender to subagent, shared receiver for subagent events).
+    subagents: RefCell<HashMap<String, (Sender<String>, Arc<Mutex<Receiver<Ev>>>)>>,
 }
 
 #[derive(Default)]
@@ -263,6 +290,301 @@ impl Agent {
 
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Relaxed)
+    }
+
+    // ---- subagent management ----
+
+    /// Spawn a new subagent: a new conversation thread with the same config.
+    fn spawn_subagent(&mut self, id: String, task: String) -> Res<String> {
+        let (to_sub, _from_sub) = channel::<String>();
+        let (to_main, from_main) = channel::<String>();
+        let (ev_tx, ev_rx) = channel::<Ev>();
+        let ev_rx = Arc::new(Mutex::new(ev_rx));
+
+        // Clone senders for the listener thread (the subagent thread also needs to_sub).
+        let to_sub_clone = to_sub.clone();
+
+        // Clone config for the subagent. The subagent gets its own agent thread.
+        let sub_cfg = self.cfg.clone();
+        let sub_info = self.info.clone();
+        let sub_shared = Arc::clone(&self.shared);
+
+        // The subagent's system prompt includes its id so it knows it's a subagent.
+        let sub_system = json!({"role": "system", "content": format!(
+            "You are a subagent (id: {id}) of the harness coding agent. You run in your own context window. \
+            You have the same tools as the main agent. Your job is to complete the task given to you and report \
+            back your results. When you are done, say \"[DONE]\" followed by a summary of what you did and the \
+            results. Do not call the subagent tools — you are already a subagent."
+        )});
+
+        thread::spawn(move || {
+            // The subagent is a simplified agent: it has its own messages and runs turn loops,
+            // but receives messages from `from_main` (String) instead of ToAgent.
+            let mut messages = vec![sub_system];
+            messages.push(json!({"role": "user", "content": task}));
+
+            // Subagent's own Ui impl that sends events back through to_sub.
+            struct SubAgentUi {
+                tx: Sender<Ev>,
+                to_sub: Sender<String>,
+            }
+            impl Ui for SubAgentUi {
+                fn show(&self, ev: Ev) {
+                    self.tx.send(ev).ok();
+                }
+                fn approve(&self) -> Option<String> { None } // subagents never need approval
+                fn send_to_agent(&self, _msg: ToAgent) -> Result<(), String> {
+                    Err("subagents cannot send to agent".into())
+                }
+            }
+            let ui = SubAgentUi { tx: ev_tx, to_sub };
+
+            // Simple turn loop for the subagent.
+            loop {
+                let mut _changed = false;
+
+                for _round in 0..MAX_ROUNDS {
+                    if sub_shared.cancel.load(Relaxed) {
+                        let _ = ui.to_sub.send("[killed]".to_string());
+                        return;
+                    }
+                    // Check for [DONE] in the last assistant message.
+                    if let Some(last) = messages.last() {
+                        if last["role"] == "assistant" {
+                            if let Some(content) = last["content"].as_str() {
+                                if content.contains("[DONE]") {
+                                    if let Some(pos) = content.find("[DONE]") {
+                                        let summary = content[pos + 6..].trim();
+                                        let _ = ui.to_sub.send(format!("[done]\n{summary}"));
+                                    } else {
+                                        let _ = ui.to_sub.send("[done]".to_string());
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // Stream a reply.
+                    let body = json!({
+                        "model": sub_cfg.model,
+                        "messages": &messages,
+                        "tools": tools::specs(&sub_cfg.shell),
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "max_tokens": if sub_info.max_ctx > 0 { MAX_TOKENS.min(sub_info.max_ctx / 4) } else { MAX_TOKENS },
+                        "temperature": 0.7,
+                        "top_p": 0.8,
+                        "top_k": 20,
+                        "min_p": 0.0,
+                        "presence_penalty": 0.0,
+                    });
+                    let resp = match sub_cfg.post("/chat/completions").send(body.to_string()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = ui.to_sub.send(format!("[error] server: {e}"));
+                            return;
+                        }
+                    };
+
+                    let mut reply_content = String::new();
+                    let mut reply_calls: Vec<(String, String, String)> = Vec::new(); // id, name, args
+                    let mut reply_reasoning = String::new();
+
+                    for line in BufReader::new(resp.into_body().into_reader()).lines() {
+                        let line = match line {
+                            Ok(l) => l,
+                            Err(_) => break,
+                        };
+                        let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+                        if data == "[DONE]" { break; }
+                        let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                        if let Some(err) = v.get("error") {
+                            let _ = ui.to_sub.send(format!("[error] server: {err}"));
+                            return;
+                        }
+                        let choice = &v["choices"][0];
+                        let delta = &choice["delta"];
+                        if let Some(r) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                            reply_reasoning.push_str(r);
+                            ui.show(Ev::Reasoning(r.to_string()));
+                        }
+                        if let Some(t) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                            reply_content.push_str(t);
+                            ui.show(Ev::Text(t.to_string()));
+                        }
+                        for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+                            let i = tc["index"].as_u64().unwrap_or(0) as usize;
+                            while reply_calls.len() <= i {
+                                reply_calls.push((String::new(), String::new(), String::new()));
+                            }
+                            let c = &mut reply_calls[i];
+                            if let Some(cid) = tc["id"].as_str() { c.0 = cid.to_string(); }
+                            if let Some(n) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                                if c.1.is_empty() { ui.show(Ev::Notice(format!("preparing {n} …"))); }
+                                c.1.push_str(n);
+                            }
+                            if let Some(a) = tc["function"]["arguments"].as_str() {
+                                c.2.push_str(a);
+                            }
+                        }
+                    }
+
+                    // Build the assistant message.
+                    let mut msg = json!({"role": "assistant", "content": reply_content});
+                    if !reply_reasoning.is_empty() {
+                        msg["reasoning_content"] = json!(reply_reasoning);
+                    }
+                    for (cid, name, args) in &reply_calls {
+                        msg["tool_calls"] = json!([{
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args}
+                        }]);
+                    }
+                    messages.push(msg);
+
+                    // Run tool calls.
+                    if reply_calls.is_empty() {
+                        // No tool calls: turn is done, wait for more input.
+                        break;
+                    }
+
+                    for (call_id, call_name, call_args) in reply_calls {
+                        if sub_shared.cancel.load(Relaxed) {
+                            let _ = ui.to_sub.send("[killed]".to_string());
+                            return;
+                        }
+                        let result = if call_name.is_empty() {
+                            "Not run: reply was cut off.".to_string()
+                        } else {
+                            let call = ToolCall { id: call_id.clone(), name: call_name.clone(), args: call_args };
+                            let outcome = match call_name.as_str() {
+                                "todo" => {
+                                    // Skip todo — subagents don't use plans.
+                                    "todo tool is not available in subagents".to_string()
+                                }
+                                _ => {
+                                    match tools::run(&sub_cfg.cwd, &sub_cfg.shell, &call, &ui) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            ui.show(Ev::Warn(format!("{call_name} failed: {e}")));
+                                            format!("error: {e}")
+                                        }
+                                    }
+                                }
+                            };
+                            outcome
+                        };
+                        let wrote = matches!(call_name.as_str(), "edit_file" | "write_file")
+                            && (result.starts_with("edited ") || result.starts_with("wrote "));
+                        _changed |= wrote;
+                        messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": tools::truncate(&result)}));
+                    }
+                }
+                ui.show(Ev::Warn(format!("stopped after {MAX_ROUNDS} tool rounds")));
+
+                // Wait for a new message from the parent.
+                match from_main.recv() {
+                    Ok(msg) => {
+                        messages.push(json!({"role": "user", "content": msg}));
+                    }
+                    Err(_) => break, // parent dropped, subagent is done.
+                }
+            }
+        });
+
+        // Store the sender (to_main) so we can send messages to this subagent.
+        self.subagents.borrow_mut().insert(id.clone(), (to_main, Arc::clone(&ev_rx)));
+
+        // Start a listener thread for subagent events (progress messages).
+        thread::spawn(move || {
+            while let Ok(ev) = ev_rx.lock().unwrap().recv() {
+                match ev {
+                    Ev::Text(t) if !t.is_empty() => {
+                        let _ = to_sub_clone.send(format!("[subagent_progress] {t}"));
+                    }
+                    Ev::Reasoning(r) if !r.is_empty() => {
+                        let _ = to_sub_clone.send(format!("[subagent_reasoning] {r}"));
+                    }
+                    Ev::ToolCall(t) => {
+                        let _ = to_sub_clone.send(format!("[subagent_tool] {t}"));
+                    }
+                    Ev::Notice(n) => {
+                        let _ = to_sub_clone.send(format!("[subagent_notice] {n}"));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        self.send(Ev::SubagentNew(id.clone()));
+        Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
+    }
+
+    /// Send a message to a subagent. Returns the subagent id or an error.
+    fn subagent_send(&self, id: &str, message: &str) -> Res<String> {
+        let senders = self.subagents.borrow();
+        let (tx, _) = senders.get(id).ok_or_else(|| format!("no subagent with id '{id}'"))?;
+        tx.send(message.to_string()).map_err(|e| format!("failed to send to subagent {id}: {e}"))?;
+        Ok(format!("Message sent to subagent {id}"))
+    }
+
+    /// Kill a subagent by id.
+    fn subagent_kill(&self, id: &str) -> Res<String> {
+        // Use interior mutability via the RefCell.
+        let mut senders = self.subagents.borrow_mut();
+        if senders.remove(id).is_some() {
+            self.shared.cancel.store(true, Relaxed);
+            self.shared.cancel.store(false, Relaxed);
+            self.send(Ev::SubagentKilled(id.to_string()));
+            Ok(format!("Subagent {id} killed."))
+        } else {
+            Err(format!("no subagent with id '{id}'").into())
+        }
+    }
+
+    /// Get status of a subagent.
+    fn subagent_status(&self, id: &str) -> Res<String> {
+        let senders = self.subagents.borrow();
+        match senders.get(id) {
+            Some(_) => Ok(format!("Subagent {id} is running.")),
+            None => Err(format!("no subagent with id '{id}'").into()),
+        }
+    }
+
+    /// Process any pending subagent messages from the channel. Called at the start of each turn.
+    fn collect_subagent_messages(&mut self) {
+        let mut senders = self.subagents.borrow_mut();
+        let mut done = Vec::new();
+        for (id, (_tx, ev_rx)) in senders.iter_mut() {
+            while let Ok(ev) = ev_rx.lock().unwrap().try_recv() {
+                match ev {
+                    Ev::Text(t) if !t.is_empty() => {
+                        self.send(Ev::SubagentMessage { id: id.clone(), text: t });
+                    }
+                    Ev::Reasoning(r) if !r.is_empty() => {
+                        self.send(Ev::SubagentMessage { id: id.clone(), text: format!("[thinking] {r}") });
+                    }
+                    Ev::ToolCall(t) => {
+                        self.send(Ev::SubagentMessage { id: id.clone(), text: format!("[tool] {t}") });
+                    }
+                    Ev::Notice(n) => {
+                        self.send(Ev::SubagentMessage { id: id.clone(), text: format!("[notice] {n}") });
+                    }
+                    Ev::Error(e) => {
+                        self.send(Ev::SubagentMessage { id: id.clone(), text: format!("[error] {e}") });
+                        done.push(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Remove completed subagents.
+        for id in done {
+            senders.remove(&id);
+            self.send(Ev::SubagentResult { id: id.clone(), result: "Subagent ended (channel closed).".to_string() });
+        }
     }
 
     /// The todo tool: replaces the plan and shows it.
@@ -407,6 +729,8 @@ impl Agent {
         let mut checked = false;
         let mut retries = 0;
         let mut last_failure: Option<(String, String)> = None;
+        // Collect any subagent messages that arrived while we were idle.
+        self.collect_subagent_messages();
         for _ in 0..MAX_ROUNDS {
             self.compact(false)?;
             let start = Instant::now();
@@ -634,6 +958,18 @@ impl Ui for Agent {
                 Ok(_) => continue,
                 Err(_) => return Some(DECLINED.into()),
             }
+        }
+    }
+
+    fn send_to_agent(&self, msg: ToAgent) -> Result<(), String> {
+        match msg {
+            ToAgent::SubagentSend(id, text) => {
+                self.subagent_send(&id, &text).map_err(|e| e.to_string()).map(|_| ())
+            }
+            ToAgent::SubagentKill(id) => {
+                self.subagent_kill(&id).map_err(|e| e.to_string()).map(|_| ())
+            }
+            _ => Err("only subagent_send and subagent_kill are supported from tools".into()),
         }
     }
 }

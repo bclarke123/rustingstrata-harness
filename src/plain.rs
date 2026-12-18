@@ -130,6 +130,10 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                     break;
                 }
                 Ev::Todo(text) => text.lines().for_each(|l| out.line(DIM, &format!("  {l}"))),
+                Ev::SubagentNew(id) => out.line(DIM, &format!("subagent {id} spawned")),
+                Ev::SubagentMessage { id, text } => out.line(DIM, &format!("[subagent {id}] {text}")),
+                Ev::SubagentResult { id, result } => out.line(YELLOW, &format!("subagent {id} done: {result}")),
+                Ev::SubagentKilled(id) => out.line(YELLOW, &format!("subagent {id} killed")),
             }
         }
     }

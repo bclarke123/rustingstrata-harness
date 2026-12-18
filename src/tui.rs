@@ -184,7 +184,11 @@ impl App<'_> {
                 self.push(Kind::Tool, "plan".into());
                 self.push(Kind::Output, text);
             }
-        }
+            Ev::SubagentNew(id) => self.push(Kind::Info, format!("subagent {id} spawned")),
+            Ev::SubagentMessage { id, text } => self.push(Kind::Output, format!("[subagent {id}] {text}")),
+            Ev::SubagentResult { id, result } => self.push(Kind::Warn, format!("subagent {id} done: {result}")),
+            Ev::SubagentKilled(id) => self.push(Kind::Warn, format!("subagent {id} killed")),
+            }
     }
 
     // ------------------------------------------------------------ keys
