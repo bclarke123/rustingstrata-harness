@@ -58,28 +58,25 @@ pub fn specs(shell: &Shell) -> Value {
                  "timeout_secs": {"type": "integer", "description": "Default 120, at most 600."}}),
           &["command"]),
         f("read_file",
-          "Read a text file. Lines come back numbered from 1.",
+          "Read a text file. Paths are relative to the working directory. Lines come back numbered from 1.",
           json!({"path": {"type": "string"},
                  "offset": {"type": "integer", "description": "First line to read, from 1."},
                  "limit": {"type": "integer", "description": "Most lines to return. Default 2000."}}),
           &["path"]),
         f("write_file",
-          "Create a file, or overwrite one, with the given content. Parent folders are created. To change an \
-           existing file use edit_file instead.",
+          "Create a file, or overwrite one, with the given content. Parent folders are created. Paths are relative to the working directory. To change an existing file use edit_file instead.",
           json!({"path": {"type": "string"}, "content": {"type": "string"},
                  "force": {"type": "boolean",
                            "description": format!("Needed to overwrite an existing file of more than {BIG_FILE_LINES} lines.")}}),
           &["path", "content"]),
         f("edit_file",
-          "Replace old_string with new_string in a file. old_string must match exactly, including whitespace, \
-           and occur exactly once unless replace_all is true. For several changes to one file, pass an edits \
-           array instead: the edits apply in order, and nothing is written unless every one matches.",
+          "Replace old_string with new_string in a file. Paths are relative to the working directory. old_string must match exactly, including whitespace, and occur exactly once unless replace_all is true. For several changes to one file, pass an edits array instead: the edits apply in order, and nothing is written unless every one matches.",
           json!({"path": {"type": "string"}, "old_string": {"type": "string"},
                  "new_string": {"type": "string"}, "replace_all": {"type": "boolean"},
                  "edits": edits_prop}),
           &["path"]),
         f("list_dir",
-          "List a folder's entries. Folders end with /.",
+          "List a folder's entries. Paths are relative to the working directory. Folders end with /.",
           json!({"path": {"type": "string", "description": "Default: the working directory."}}),
           &[]),
         f("find_files",
@@ -97,7 +94,7 @@ pub fn specs(shell: &Shell) -> Value {
                  "max_results": {"type": "integer", "description": "Default 100."}}),
           &["pattern"]),
         f("tree",
-          "Show a folder tree with file sizes. Skips .git, target and node_modules unless hide is given.",
+          "Show a folder tree with file sizes. Paths are relative to the working directory. Skips .git, target and node_modules unless hide is given.",
           json!({"path": {"type": "string", "description": "Default: the working directory."},
                  "depth": {"type": "integer", "description": "Default 4."},
                  "hide": {"type": "array", "items": {"type": "string"},
@@ -161,7 +158,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
             let text = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
             let total = text.lines().count();
-            ui.show(Ev::Notice(format!("read {} ({total} lines)", path.display())));
+            ui.show(Ev::Notice(format!("read {} ({total} lines)", rel_path(cwd, &path))));
             let mut out: String = text
                 .lines()
                 .enumerate()
@@ -189,13 +186,13 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
                     return Err(format!(
                         "{} already has {n} lines. Change it with edit_file; set force only if a full rewrite is \
                          really needed.",
-                        path.display()
+                        rel_path(cwd, &path)
                     )
                     .into());
                 }
             }
             let verb = if existing.is_some() { "overwrite" } else { "create" };
-            ui.show(Ev::ToolCall(format!("{verb} {} ({} lines)", path.display(), content.lines().count())));
+            ui.show(Ev::ToolCall(format!("{verb} {} ({} lines)", rel_path(cwd, &path), content.lines().count())));
             if let Some(no) = ui.approve() {
                 return Ok(no);
             }
@@ -203,7 +200,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
                 std::fs::create_dir_all(dir)?;
             }
             std::fs::write(&path, content.trim_start_matches('\u{feff}'))?;
-            Ok(format!("wrote {}", path.display()))
+            Ok(format!("wrote {}", rel_path(cwd, &path)))
         }
         "edit_file" => {
             let path = resolve(cwd, &s("path")?);
@@ -254,7 +251,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             }
 
             let count = if edits.len() == 1 { String::new() } else { format!(" ({} edits)", edits.len()) };
-            ui.show(Ev::ToolCall(format!("edit {}{count}", path.display())));
+            ui.show(Ev::ToolCall(format!("edit {}{count}", rel_path(cwd, &path))));
             for (old, new, _) in &edits {
                 ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
             }
@@ -262,7 +259,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
                 return Ok(no);
             }
             std::fs::write(&path, text)?;
-            let mut msg = format!("edited {} ({total} replacement{})", path.display(), if total == 1 { "" } else { "s" });
+            let mut msg = format!("edited {} ({total} replacement{})", rel_path(cwd, &path), if total == 1 { "" } else { "s" });
             for note in notes {
                 ui.show(Ev::Notice(note.clone()));
                 msg.push_str(&format!("\nnote: {note}"));
@@ -271,7 +268,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
         }
         "list_dir" => {
             let path = path_arg("path");
-            ui.show(Ev::Notice(format!("list {}", path.display())));
+            ui.show(Ev::Notice(format!("list {}", rel_path(cwd, &path))));
             let mut rows: Vec<String> = std::fs::read_dir(&path)?
                 .flatten()
                 .map(|e| {
@@ -359,8 +356,8 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
                 Some(a) => a.iter().filter_map(|v| v.as_str()).map(String::from).collect(),
                 None => SKIP_DIRS.iter().map(|s| s.to_string()).collect(),
             };
-            ui.show(Ev::Notice(format!("tree {}", path.display())));
-            let mut out = format!("{}/\n", path.display());
+            ui.show(Ev::Notice(format!("tree {}", rel_path(cwd, &path))));
+            let mut out = format!("{}/\n", rel_path(cwd, &path));
             let mut count = 0;
             tree(&path, "", depth, &hide, &mut out, &mut count)?;
             Ok(out)
@@ -460,7 +457,35 @@ fn human_size(n: u64) -> String {
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = PathBuf::from(p);
-    if p.is_absolute() { p } else { cwd.join(p) }
+    if p.is_absolute() {
+        // Try to convert back to a relative path from cwd, then re-join.
+        // This ensures the result is always an absolute path under cwd.
+        if let Some(rel) = strip_rel(cwd, p.to_string_lossy().as_ref()) {
+            return cwd.join(rel);
+        }
+        p
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// Try to strip the cwd prefix from an absolute path, normalizing slashes first.
+fn strip_rel(cwd: &Path, p: &str) -> Option<PathBuf> {
+    // Normalize both to forward-slash strings for comparison.
+    let cwd_s = cwd.to_string_lossy().replace('\\', "/");
+    let p_s = p.replace('\\', "/");
+    p_s.strip_prefix(&cwd_s).map(|rest| {
+        let trimmed = rest.strip_prefix('/').unwrap_or(rest);
+        PathBuf::from(trimmed)
+    })
+}
+
+/// Format a path for display: relative to cwd with forward slashes.
+fn rel_path(cwd: &Path, p: &Path) -> String {
+    p.strip_prefix(cwd)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// The first `n` lines of a tool's output, for showing to the user.
@@ -633,5 +658,22 @@ mod tests {
         let (r, after) = edit("all", "a a", json!({"old_string": "a", "new_string": "b", "replace_all": true}));
         assert!(r.is_ok());
         assert_eq!(after, "b b");
+    }
+
+    #[test]
+    fn resolve_converts_absolute_path_to_relative() {
+        let dir = std::env::temp_dir().join(format!("harness-test-{}-abs", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("f.txt");
+        std::fs::write(&abs, "a b c").unwrap();
+        let call = ToolCall { id: "1".into(), name: "edit_file".into(), args: json!({
+            "path": abs.to_string_lossy().to_string(),
+            "old_string": "b", "new_string": "B"
+        }).to_string() };
+        let result = run(&dir, &test_shell(), &call, &Yes);
+        let after = std::fs::read_to_string(&abs).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(after, "a B c");
     }
 }
