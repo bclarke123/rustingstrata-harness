@@ -31,6 +31,19 @@ pub trait Ui {
 }
 
 pub fn specs() -> Value {
+    let edits_prop = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"}
+            },
+            "required": ["old_string", "new_string"]
+        },
+        "description": "Multiple edits to apply sequentially to the file. Prefer this over separate tool calls."
+    });
     let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
         json!({"type": "function", "function": {
             "name": name, "description": desc,
@@ -59,10 +72,15 @@ pub fn specs() -> Value {
           &["path", "content"]),
         f("edit_file",
           "Replace old_string with new_string in a file. old_string must match exactly, including whitespace, \
-           and occur exactly once unless replace_all is true.",
+           and occur exactly once unless replace_all is true. You can make multiple edits in one call by passing \
+           multiple {old_string, new_string} pairs in an `edits` array instead — this is much better for context \
+           than separate tool calls. When using `edits`, the tool applies all edits sequentially (in order) to the \
+           file content. `replace_all` applies to each edit individually. Always prefer batched edits to \
+           separate calls.",
           json!({"path": {"type": "string"}, "old_string": {"type": "string"},
-                 "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}),
-          &["path", "old_string", "new_string"]),
+                 "new_string": {"type": "string"}, "replace_all": {"type": "boolean"},
+                 "edits": edits_prop}),
+          &["path", "edits"]),
         f("list_dir",
           "List a folder's entries. Folders end with /.",
           json!({"path": {"type": "string", "description": "Default: the working directory."}}),
@@ -149,23 +167,64 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
         }
         "edit_file" => {
             let path = resolve(cwd, &s("path")?);
-            let (old, new) = (s("old_string")?, s("new_string")?);
-            let all = args["replace_all"].as_bool().unwrap_or(false);
             let text = std::fs::read_to_string(&path)?;
-            let n = if old.is_empty() { 0 } else { text.matches(&old).count() };
-            if n == 0 {
-                return Err("old_string not found in the file; read the file and copy the text exactly".into());
+            let edits_val = &args["edits"];
+
+            // Support legacy single-edit (old_string/new_string) for backwards compat
+            if edits_val.is_array() {
+                let edits: Vec<(String, String, bool)> = edits_val
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        let old = e["old_string"].as_str().unwrap_or("").to_string();
+                        let new = e["new_string"].as_str().unwrap_or("").to_string();
+                        let all = e["replace_all"].as_bool().unwrap_or(false);
+                        (old, new, all)
+                    })
+                    .collect();
+                let mut total = 0usize;
+                let mut result = text.clone();
+                for (old, new, all) in &edits {
+                    if old.is_empty() { continue; }
+                    let n = result.matches(old).count();
+                    if n == 0 {
+                        return Err(format!("batch edit 1: old_string not found in the file; read the file and copy the text exactly").into());
+                    }
+                    if n > 1 && !all {
+                        return Err(format!("batch edit: old_string occurs {} times; add surrounding lines or set replace_all", n).into());
+                    }
+                    result = result.replace(old, new);
+                    total += n;
+                }
+                ui.show(Ev::ToolCall(format!("edit {} ({} edits)", path.display(), edits.len())));
+                for (_i, (old, new, _all)) in edits.iter().enumerate() {
+                    ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
+                }
+                if let Some(no) = ui.approve() {
+                    return Ok(no);
+                }
+                std::fs::write(&path, result)?;
+                Ok(format!("edited {} ({} edits, {} replacement{})", path.display(), edits.len(), total, if total == 1 { "" } else { "s" }))
+            } else {
+                // Legacy single-edit mode
+                let (old, new) = (s("old_string")?, s("new_string")?);
+                let all = args["replace_all"].as_bool().unwrap_or(false);
+                let n = if old.is_empty() { 0 } else { text.matches(&old).count() };
+                if n == 0 {
+                    return Err("old_string not found in the file; read the file and copy the text exactly".into());
+                }
+                if n > 1 && !all {
+                    return Err(format!("old_string occurs {n} times; add surrounding lines or set replace_all").into());
+                }
+                ui.show(Ev::ToolCall(format!("edit {}", path.display())));
+                ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
+                if let Some(no) = ui.approve() {
+                    return Ok(no);
+                }
+                std::fs::write(&path, text.replace(&old, &new))?;
+                Ok(format!("edited {} ({n} replacement{})", path.display(), if n == 1 { "" } else { "s" }))
             }
-            if n > 1 && !all {
-                return Err(format!("old_string occurs {n} times; add surrounding lines or set replace_all").into());
-            }
-            ui.show(Ev::ToolCall(format!("edit {}", path.display())));
-            ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
-            if let Some(no) = ui.approve() {
-                return Ok(no);
-            }
-            std::fs::write(&path, text.replace(&old, &new))?;
-            Ok(format!("edited {} ({n} replacement{})", path.display(), if n == 1 { "" } else { "s" }))
         }
         "list_dir" => {
             let path = path_arg("path");

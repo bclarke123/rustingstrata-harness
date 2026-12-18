@@ -426,9 +426,10 @@ The user approves commands and file changes; if they decline one, adjust instead
 the task is done, reply briefly with what you did and anything that did not work.\n\n\
 Each reply is limited to {reply} tokens and the whole conversation to {ctx}. A reply that hits either limit \
 is cut off and its tool call is not run, so work in small steps: change existing files with several small \
-edit_file calls rather than rewriting them, and keep each write_file short. When the conversation grows long, \
-old tool results are removed and the conversation may be replaced by a summary, so read a file again rather than \
-relying on an old copy.",
+edit_file calls rather than rewriting them. When making multiple edits to the same file, always use the `edits` \
+array to batch them into one call — this saves context and round-trips compared to separate `edit_file` calls. \
+Keep each write_file short. When the conversation grows long, old tool results are removed and the conversation \
+may be replaced by a summary, so read a file again rather than relying on an old copy.",
         reply = if info.max_ctx > 0 { MAX_TOKENS.min(info.max_ctx / 4) } else { MAX_TOKENS },
         model = info.model,
         url = cfg.url,
