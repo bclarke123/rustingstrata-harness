@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Model/tool round trips allowed for one user message.
-const MAX_ROUNDS: usize = 50;
+const MAX_ROUNDS: usize = 250;
 /// Output limit for one reply, in tokens; small context windows get a quarter of the window instead.
 const MAX_TOKENS: u64 = 16384;
 /// Compact when the conversation plus room for one reply passes this share of the context window.
