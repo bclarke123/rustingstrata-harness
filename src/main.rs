@@ -28,8 +28,8 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
   --plain       line-based mode instead of the full-screen UI (automatic when input is piped)
   --no-serve    do not start RustingStrata if the server is not running
   --ctx N       act as if the context window were N tokens (compacts sooner; for testing)
-  --check CMD   command run after each step that changes files (default: cargo build, when there is a Cargo.toml)
-  --no-check    no automatic check
+  --check [CMD] after each step that changes files, run CMD and show the model the result
+                (off by default; --check alone runs cargo build in a Rust project)
   --no-preserve don't send earlier reasoning back to the model (sent by default)";
 
 struct Opts {
@@ -95,10 +95,15 @@ fn parse_args() -> Res<Opts> {
         serve: true,
         ctx: None,
     };
-    let mut check: Option<String> = None;
-    let mut no_check = false;
+    // None: no check. Some(None): --check alone, so the default for the project. Some(Some(cmd)): --check CMD.
+    let mut check: Option<Option<String>> = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
+        // --check takes an optional command.
+        if a == "--check" {
+            check = Some(args.next_if(|s| !s.starts_with("--")));
+            continue;
+        }
         // --think takes an optional number.
         if a == "--think" {
             opts.think = true;
@@ -121,8 +126,6 @@ fn parse_args() -> Res<Opts> {
             "--yolo" => opts.yolo = true,
             "--plain" => opts.plain = true,
             "--no-serve" => opts.serve = false,
-            "--check" => check = Some(value()?),
-            "--no-check" => no_check = true,
             "--no-preserve" => opts.preserve = false,
             "--ctx" => opts.ctx = Some(value()?.parse().map_err(|_| "--ctx needs a number of tokens")?),
             "-h" | "--help" => {
@@ -132,13 +135,13 @@ fn parse_args() -> Res<Opts> {
             _ => return Err(format!("unknown argument: {a}").into()),
         }
     }
-    // A Rust project gets `cargo build` after each change unless told otherwise. Short messages save context.
+    // --check alone means `cargo build` in a Rust project. Short messages save context.
     let cargo = opts.cfg.cwd.join("Cargo.toml").exists();
-    opts.cfg.check = match (no_check, check) {
-        (true, _) => None,
-        (false, Some(c)) => Some(c),
-        (false, None) if cargo => Some("cargo build --quiet --message-format short".into()),
-        _ => None,
+    opts.cfg.check = match check {
+        Some(Some(cmd)) => Some(cmd),
+        Some(None) if cargo => Some("cargo build --quiet --message-format short".into()),
+        Some(None) => return Err("--check needs a command here: there is no Cargo.toml to default to cargo build".into()),
+        None => None,
     };
     Ok(opts)
 }

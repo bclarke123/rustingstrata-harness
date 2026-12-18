@@ -4,7 +4,7 @@ A terminal coding agent that talks to a local LLM server (RustingStrata) and hel
 
 ## What it does
 
-You type a request. The agent reasons about it, calls tools (read files, edit files, run shell commands, search your project), shows you what it's doing, and asks your approval before making changes. It runs an automatic check (e.g. `cargo build`) after every file change and feeds the result back to itself so it can fix errors.
+You type a request. The agent reasons about it, calls tools (read files, edit files, run shell commands, search your project), shows you what it's doing, and asks your approval before making changes. With `--check`, it also runs a check command (e.g. `cargo build`) after every file change and feeds the result back to itself so it can fix errors.
 
 It runs in two modes:
 
@@ -30,7 +30,7 @@ A local LLM server speaking the OpenAI-compatible `/chat/completions` API. This 
 .\target\debug\harness.exe
 ```
 
-If RustingStrata isn't already running, harness starts it automatically. If you have a Rust project in the current directory, `cargo build --quiet --message-format short` runs automatically after every file change.
+If RustingStrata isn't already running, harness starts it automatically. With `--check`, `cargo build --quiet --message-format short` runs after every file change in a Rust project.
 
 ### Key flags
 
@@ -44,8 +44,7 @@ If RustingStrata isn't already running, harness starts it automatically. If you 
 | `--plain` | Line-based mode (also automatic when stdin/stdout are not terminals) |
 | `--no-serve` | Don't start RustingStrata if it's not running |
 | `--ctx N` | Act as if the context window were N tokens (for testing compaction) |
-| `--check CMD` | Custom check command after file changes |
-| `--no-check` | Disable automatic checks |
+| `--check [CMD]` | Run a check after file changes (off by default; alone, `cargo build` in a Rust project) |
 | `--no-preserve` | Don't send earlier reasoning back to the model |
 
 ## Tools

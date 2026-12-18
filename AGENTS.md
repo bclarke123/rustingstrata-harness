@@ -23,8 +23,8 @@ To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle 
   off at the output limit and the change is lost.
 - Prefer the simplest design that handles the cases at hand. If a change needs more than about 150 new lines,
   stop and describe your plan to the user first.
-- After each step that changes files, the harness runs `cargo build` for you and adds the result to your last
-  tool result. When it reports an error or warning, fix that before anything else.
+- After each change, run `cargo build` and fix every error and warning before moving on. (If the harness was
+  started with `--check`, it runs the build for you and adds the result to your last tool result instead.)
 - Tests must call the code under test, not check constants. Run `cargo test` before committing.
 - Never run `cargo build --release`. The harness you are running is `target\release\harness.exe`, and Windows
   locks a running program, so the build fails. Debug builds go to `target\debug\harness.exe`.
@@ -46,8 +46,8 @@ Task: "add a context argument to grep that also shows N lines around each match"
    same way: `grep` for `f("grep"`.
 3. Make one small edit with `edit_file`, copying `old_string` exactly from what you just read. Two places in one file
    go in one call, as an `edits` array.
-4. Read the check result at the end of the tool result. If it fails, read the error, look at the line it names, and
-   fix that one thing. Do not rewrite the function.
+4. Run `cargo build`. If it fails, read the error, look at the line it names, and fix that one thing. Do not
+   rewrite the function.
 5. Add or update a test that calls the changed code, then run `cargo test` with `run_shell`.
 6. Commit: `git add -A; git commit -m "grep: add context lines"`.
 7. Reply in two or three sentences: what changed, and how you checked it.
