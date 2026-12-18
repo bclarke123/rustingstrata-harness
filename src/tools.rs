@@ -42,7 +42,7 @@ pub fn specs() -> Value {
             },
             "required": ["old_string", "new_string"]
         },
-        "description": "Multiple edits to apply sequentially to the file. Prefer this over separate tool calls."
+        "description": "Several edits to this file, applied in order. Use instead of old_string and new_string."
     });
     let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
         json!({"type": "function", "function": {
@@ -72,15 +72,12 @@ pub fn specs() -> Value {
           &["path", "content"]),
         f("edit_file",
           "Replace old_string with new_string in a file. old_string must match exactly, including whitespace, \
-           and occur exactly once unless replace_all is true. You can make multiple edits in one call by passing \
-           multiple {old_string, new_string} pairs in an `edits` array instead — this is much better for context \
-           than separate tool calls. When using `edits`, the tool applies all edits sequentially (in order) to the \
-           file content. `replace_all` applies to each edit individually. Always prefer batched edits to \
-           separate calls.",
+           and occur exactly once unless replace_all is true. For several changes to one file, pass an edits \
+           array instead: the edits apply in order, and nothing is written unless every one matches.",
           json!({"path": {"type": "string"}, "old_string": {"type": "string"},
                  "new_string": {"type": "string"}, "replace_all": {"type": "boolean"},
                  "edits": edits_prop}),
-          &["path", "edits"]),
+          &["path"]),
         f("list_dir",
           "List a folder's entries. Folders end with /.",
           json!({"path": {"type": "string", "description": "Default: the working directory."}}),
@@ -167,64 +164,52 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
         }
         "edit_file" => {
             let path = resolve(cwd, &s("path")?);
-            let text = std::fs::read_to_string(&path)?;
-            let edits_val = &args["edits"];
+            // A plain old_string/new_string call is a batch of one.
+            let items = match args["edits"].as_array() {
+                Some(a) => a.clone(),
+                None => vec![args.clone()],
+            };
+            if items.is_empty() {
+                return Err("edits is empty".into());
+            }
+            // Names the failing edit in errors, when there is more than one.
+            let at = |i: usize| if items.len() == 1 { String::new() } else { format!("edit {} of {}: ", i + 1, items.len()) };
 
-            // Support legacy single-edit (old_string/new_string) for backwards compat
-            if edits_val.is_array() {
-                let edits: Vec<(String, String, bool)> = edits_val
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|e| {
-                        let old = e["old_string"].as_str().unwrap_or("").to_string();
-                        let new = e["new_string"].as_str().unwrap_or("").to_string();
-                        let all = e["replace_all"].as_bool().unwrap_or(false);
-                        (old, new, all)
-                    })
-                    .collect();
-                let mut total = 0usize;
-                let mut result = text.clone();
-                for (old, new, all) in &edits {
-                    if old.is_empty() { continue; }
-                    let n = result.matches(old).count();
-                    if n == 0 {
-                        return Err(format!("batch edit 1: old_string not found in the file; read the file and copy the text exactly").into());
-                    }
-                    if n > 1 && !all {
-                        return Err(format!("batch edit: old_string occurs {} times; add surrounding lines or set replace_all", n).into());
-                    }
-                    result = result.replace(old, new);
-                    total += n;
+            let mut edits = Vec::new();
+            for (i, e) in items.iter().enumerate() {
+                let field = |k: &str| e[k].as_str().map(String::from).ok_or_else(|| format!("{}missing string '{k}'", at(i)));
+                let (old, new) = (field("old_string")?, field("new_string")?);
+                if old.is_empty() {
+                    return Err(format!("{}old_string is empty", at(i)).into());
                 }
-                ui.show(Ev::ToolCall(format!("edit {} ({} edits)", path.display(), edits.len())));
-                for (_i, (old, new, _all)) in edits.iter().enumerate() {
-                    ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
-                }
-                if let Some(no) = ui.approve() {
-                    return Ok(no);
-                }
-                std::fs::write(&path, result)?;
-                Ok(format!("edited {} ({} edits, {} replacement{})", path.display(), edits.len(), total, if total == 1 { "" } else { "s" }))
-            } else {
-                // Legacy single-edit mode
-                let (old, new) = (s("old_string")?, s("new_string")?);
-                let all = args["replace_all"].as_bool().unwrap_or(false);
-                let n = if old.is_empty() { 0 } else { text.matches(&old).count() };
+                edits.push((old, new, e["replace_all"].as_bool().unwrap_or(false)));
+            }
+
+            // Apply each edit to the result of the previous one, and write only if all of them match.
+            let mut text = std::fs::read_to_string(&path)?;
+            let mut total = 0;
+            for (i, (old, new, all)) in edits.iter().enumerate() {
+                let n = text.matches(old.as_str()).count();
                 if n == 0 {
-                    return Err("old_string not found in the file; read the file and copy the text exactly".into());
+                    return Err(format!("{}old_string not found; read the file and copy the text exactly", at(i)).into());
                 }
                 if n > 1 && !all {
-                    return Err(format!("old_string occurs {n} times; add surrounding lines or set replace_all").into());
+                    return Err(format!("{}old_string occurs {n} times; add surrounding lines or set replace_all", at(i)).into());
                 }
-                ui.show(Ev::ToolCall(format!("edit {}", path.display())));
-                ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
-                if let Some(no) = ui.approve() {
-                    return Ok(no);
-                }
-                std::fs::write(&path, text.replace(&old, &new))?;
-                Ok(format!("edited {} ({n} replacement{})", path.display(), if n == 1 { "" } else { "s" }))
+                text = text.replace(old.as_str(), new);
+                total += n;
             }
+
+            let count = if edits.len() == 1 { String::new() } else { format!(" ({} edits)", edits.len()) };
+            ui.show(Ev::ToolCall(format!("edit {}{count}", path.display())));
+            for (old, new, _) in &edits {
+                ui.show(Ev::Diff { old: old.clone(), new: new.clone() });
+            }
+            if let Some(no) = ui.approve() {
+                return Ok(no);
+            }
+            std::fs::write(&path, text)?;
+            Ok(format!("edited {} ({total} replacement{})", path.display(), if total == 1 { "" } else { "s" }))
         }
         "list_dir" => {
             let path = path_arg("path");
@@ -398,4 +383,81 @@ pub fn truncate(s: &str) -> String {
     let head = floor(MAX_RESULT / 2);
     let tail = floor(s.len() - MAX_RESULT / 2);
     format!("{}\n\n... [{} bytes cut] ...\n\n{}", &s[..head], tail - head, &s[tail..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Approves everything and shows nothing.
+    struct Yes;
+    impl Ui for Yes {
+        fn show(&self, _: Ev) {}
+        fn approve(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// Writes `content` to a fresh file, runs edit_file with `args`, and returns the result and the file afterwards.
+    fn edit(name: &str, content: &str, args: Value) -> (Res<String>, String) {
+        let dir = std::env::temp_dir().join(format!("harness-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), content).unwrap();
+        let mut args = args;
+        args["path"] = json!("f.txt");
+        let call = ToolCall { id: "1".into(), name: "edit_file".into(), args: args.to_string() };
+        let result = run(&dir, &call, &Yes);
+        let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        (result, after)
+    }
+
+    #[test]
+    fn single_edit() {
+        let (r, after) = edit("single", "a b c", json!({"old_string": "b", "new_string": "B"}));
+        assert!(r.is_ok());
+        assert_eq!(after, "a B c");
+    }
+
+    #[test]
+    fn batch_applies_in_order() {
+        let edits = json!([{"old_string": "a", "new_string": "x"}, {"old_string": "x b", "new_string": "y"}]);
+        let (r, after) = edit("order", "a b c", json!({"edits": edits}));
+        assert!(r.is_ok());
+        assert_eq!(after, "y c");
+    }
+
+    #[test]
+    fn missing_new_string_is_an_error_and_writes_nothing() {
+        let edits = json!([{"old_string": "a", "new_string": "x"}, {"old_string": "b"}]);
+        let (r, after) = edit("missing", "a b c", json!({"edits": edits}));
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("edit 2 of 2") && err.contains("new_string"), "{err}");
+        assert_eq!(after, "a b c");
+    }
+
+    #[test]
+    fn empty_old_string_is_an_error() {
+        let edits = json!([{"old_string": "", "new_string": "x"}]);
+        let (r, after) = edit("empty", "a b c", json!({"edits": edits}));
+        assert!(r.unwrap_err().to_string().contains("empty"));
+        assert_eq!(after, "a b c");
+    }
+
+    #[test]
+    fn errors_name_the_failing_edit() {
+        let edits = json!([{"old_string": "a", "new_string": "x"}, {"old_string": "zzz", "new_string": "y"}]);
+        let (r, after) = edit("notfound", "a b c", json!({"edits": edits}));
+        assert!(r.unwrap_err().to_string().starts_with("edit 2 of 2: old_string not found"));
+        assert_eq!(after, "a b c");
+    }
+
+    #[test]
+    fn ambiguous_match_needs_replace_all() {
+        let (r, _) = edit("ambiguous", "a a", json!({"old_string": "a", "new_string": "b"}));
+        assert!(r.unwrap_err().to_string().contains("occurs 2 times"));
+        let (r, after) = edit("all", "a a", json!({"old_string": "a", "new_string": "b", "replace_all": true}));
+        assert!(r.is_ok());
+        assert_eq!(after, "b b");
+    }
 }
