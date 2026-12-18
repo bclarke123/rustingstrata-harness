@@ -122,6 +122,8 @@ pub enum ToAgent {
     Compact,
     /// The answer to `Ev::NeedApproval`: `None` allows, `Some(text)` is the refusal the model sees.
     Answer(Option<String>),
+    /// Spawn a subagent with the given id and task.
+    SubagentSpawn(String, String),
     /// Send a message to a subagent by id.
     SubagentSend(String, String),
     /// Kill a subagent by id.
@@ -208,6 +210,11 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
                     agent.known_len = 0;
                 }
                 ToAgent::Answer(_) => {}
+                ToAgent::SubagentSpawn(id, task) => {
+                    if let Err(e) = agent.spawn_subagent(id, task) {
+                        agent.send(Ev::Error(e.to_string()));
+                    }
+                }
                 ToAgent::SubagentSend(id, msg) => {
                     if let Err(e) = agent.subagent_send(&id, &msg) {
                         agent.send(Ev::Error(e.to_string()));
@@ -295,7 +302,7 @@ impl Agent {
     // ---- subagent management ----
 
     /// Spawn a new subagent: a new conversation thread with the same config.
-    fn spawn_subagent(&mut self, id: String, task: String) -> Res<String> {
+    fn spawn_subagent(&self, id: String, task: String) -> Res<String> {
         let (to_sub, _from_sub) = channel::<String>();
         let (to_main, from_main) = channel::<String>();
         let (ev_tx, ev_rx) = channel::<Ev>();
@@ -541,15 +548,6 @@ impl Agent {
             Ok(format!("Subagent {id} killed."))
         } else {
             Err(format!("no subagent with id '{id}'").into())
-        }
-    }
-
-    /// Get status of a subagent.
-    fn subagent_status(&self, id: &str) -> Res<String> {
-        let senders = self.subagents.borrow();
-        match senders.get(id) {
-            Some(_) => Ok(format!("Subagent {id} is running.")),
-            None => Err(format!("no subagent with id '{id}'").into()),
         }
     }
 
@@ -963,13 +961,16 @@ impl Ui for Agent {
 
     fn send_to_agent(&self, msg: ToAgent) -> Result<(), String> {
         match msg {
+            ToAgent::SubagentSpawn(id, task) => {
+                self.spawn_subagent(id, task).map_err(|e| e.to_string()).map(|_| ())
+            }
             ToAgent::SubagentSend(id, text) => {
                 self.subagent_send(&id, &text).map_err(|e| e.to_string()).map(|_| ())
             }
             ToAgent::SubagentKill(id) => {
                 self.subagent_kill(&id).map_err(|e| e.to_string()).map(|_| ())
             }
-            _ => Err("only subagent_send and subagent_kill are supported from tools".into()),
+            _ => Err("only subagent_spawn, subagent_send and subagent_kill are supported from tools".into()),
         }
     }
 }

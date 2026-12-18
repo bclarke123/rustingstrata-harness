@@ -380,7 +380,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             let id = format!("s{}", std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
             ui.show(Ev::Notice(format!("spawning subagent {id} …")));
-            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), task))?;
+            ui.send_to_agent(ToAgent::SubagentSpawn(id.clone(), task))?;
             Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
         }
         "subagent_send" => {
@@ -392,7 +392,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
         }
         "subagent_status" => {
             let id = s("id")?;
-            ui.send_to_agent(ToAgent::SubagentKill(id.clone()))?;
+            ui.send_to_agent(ToAgent::SubagentSend(id.clone(), "[status]".to_string()))?;
             Ok(format!("Subagent {id} status: running (use subagent_kill to terminate)."))
         }
         "subagent_kill" => {
