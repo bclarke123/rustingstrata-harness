@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const MAX_LINES: usize = 5000;
 /// Lines moved per notch of the mouse wheel.
 const SCROLL_LINES: usize = 3;
+/// The input box grows with its text up to this many rows, then scrolls.
+const INPUT_MAX_ROWS: usize = 8;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Reasoning lines shown under the header while the model is still thinking.
 const REASONING_TAIL: usize = 3;
@@ -67,8 +69,6 @@ struct App<'a> {
     show_reasoning: bool,
     input: Vec<char>,
     cursor: usize,
-    /// Line of the cursor within the multi-line input area.
-    cursor_line: usize,
     history: Vec<String>,
     hist_pos: Option<usize>,
     /// Lines scrolled up from the bottom; 0 follows new output.
@@ -92,7 +92,6 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         show_reasoning: false,
         input: Vec::new(),
         cursor: 0,
-        cursor_line: 0,
         history: Vec::new(),
         hist_pos: None,
         scroll_back: 0,
@@ -263,7 +262,8 @@ impl App<'_> {
         // AltGr arrives as Ctrl+Alt on Windows, and types characters.
         let typing = !ctrl || k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
-            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Some terminals don't report Shift+Enter, so Alt+Enter works too.
+            KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 self.input.insert(self.cursor, '\n');
                 self.cursor += 1;
             }
@@ -307,7 +307,6 @@ impl App<'_> {
     fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
-        self.cursor_line = 0;
         self.hist_pos = None;
     }
 
@@ -406,7 +405,8 @@ impl App<'_> {
 
     fn draw(&mut self, f: &mut Frame) {
         let [main, status, input] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(3)]).areas(f.area());
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(input_rows(&self.input, f.area().width) + 2)])
+                .areas(f.area());
 
         let para = Paragraph::new(self.transcript()).wrap(Wrap { trim: false });
         let total = para.line_count(main.width);
@@ -520,64 +520,98 @@ impl App<'_> {
 
     fn draw_input(&self, f: &mut Frame, area: ratatui::layout::Rect) {
         let (title, color) = match self.state {
-            State::Idle => (" message · Enter sends · /help ", Color::DarkGray),
+            State::Idle => (" message · Enter sends · Shift+Enter new line · /help ", Color::DarkGray),
             State::Busy => (" working · Esc cancels ", Color::DarkGray),
             State::Approval => (" allow?  y yes · a always · n no · or type what to do instead and press Enter ", Color::Yellow),
         };
         let block = Block::bordered().title(title).border_style(Style::new().fg(color));
         let inner = block.inner(area);
-        let width = inner.width as usize;
-        let input_text: String = self.input.iter().collect();
-
-        // Calculate cursor visual line and column from cursor character position.
-        let mut cursor_line = 0;
-        let mut cursor_col = 0;
-        let mut found = false;
-        for line in input_text.split('\n') {
-            let visual_lines = if width > 0 {
-                ((line.chars().count() + width - 1) / width).max(1)
-            } else {
-                1
-            };
-            if !found {
-                let mut chars_in_line = 0;
-                for v in 0..visual_lines {
-                    let seg_end = chars_in_line + width.min(line.len() - chars_in_line);
-                    if self.cursor <= seg_end {
-                        cursor_line += v;
-                        cursor_col = self.cursor - chars_in_line;
-                        found = true;
-                        break;
-                    }
-                    chars_in_line = seg_end;
-                }
-                if !found {
-                    cursor_line += visual_lines;
-                }
-            } else {
-                cursor_line += visual_lines;
-            }
-        }
-        if !found {
-            cursor_line = 0;
-            cursor_col = 0;
-        }
-
-        // Visible text: show all lines, paragraph handles wrapping to fit area.
-        let lines: Vec<&str> = input_text.split('\n').collect();
-        let visible: String = lines.join("\n");
-
-        // Build styled lines for the paragraph.
-        let styled_lines: Vec<Line> = visible.split('\n').map(|l| Line::styled(l.to_string(), Style::new().fg(Color::White))).collect();
-        let para = Paragraph::new(styled_lines).style(Style::default().bg(Color::DarkGray));
-        f.render_widget(para, area);
-        f.render_widget(block, area);
-        // Cursor position: x = cursor_col within inner, y = cursor_line within inner.
-        let col = cursor_col.min(width.saturating_sub(1));
-        f.set_cursor_position(Position::new(inner.x + col as u16, inner.y + cursor_line as u16));
+        let (lines, (row, col)) = wrap_input(&self.input, self.cursor, inner.width.max(1) as usize);
+        // When the input is taller than the box, keep the cursor's line in view.
+        let height = (inner.height as usize).max(1);
+        let top = row.saturating_sub(height - 1);
+        let shown: Vec<Line> = lines.into_iter().skip(top).take(height).map(Line::raw).collect();
+        // The block goes on the paragraph, so the text is drawn inside the border, not under it.
+        f.render_widget(Paragraph::new(shown).block(block), area);
+        let col = col.min(inner.width.saturating_sub(1) as usize);
+        f.set_cursor_position(Position::new(inner.x + col as u16, inner.y + (row - top) as u16));
     }
+}
+
+/// Rows of the input box drawn at this width, from 1 up to INPUT_MAX_ROWS.
+fn input_rows(input: &[char], width: u16) -> u16 {
+    let width = width.saturating_sub(2).max(1) as usize;
+    wrap_input(input, 0, width).0.len().clamp(1, INPUT_MAX_ROWS) as u16
+}
+
+/// Splits the input into the rows it takes at this width: at each newline, and where a line is too long.
+/// Also returns the cursor's (row, column).
+fn wrap_input(input: &[char], cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(1);
+    let mut rows = vec![String::new()];
+    let mut used = 0; // characters in the last row
+    let mut at = None;
+    for (i, &c) in input.iter().enumerate() {
+        if c != '\n' && used == width {
+            rows.push(String::new());
+            used = 0;
+        }
+        if i == cursor {
+            at = Some((rows.len() - 1, used));
+        }
+        if c == '\n' {
+            rows.push(String::new());
+            used = 0;
+        } else {
+            rows.last_mut().unwrap().push(c);
+            used += 1;
+        }
+    }
+    let at = at.unwrap_or_else(|| {
+        // The cursor is after the last character; a full row means it starts the next one.
+        if used == width {
+            rows.push(String::new());
+            (rows.len() - 1, 0)
+        } else {
+            (rows.len() - 1, used)
+        }
+    });
+    (rows, at)
 }
 
 fn kilo(n: u64) -> String {
     if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chars(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    #[test]
+    fn input_wraps_at_newlines_and_width() {
+        let (rows, at) = wrap_input(&chars("ab\ncdefg"), 8, 3);
+        assert_eq!(rows, ["ab", "cde", "fg"]);
+        assert_eq!(at, (2, 2)); // after the g
+        assert_eq!(wrap_input(&chars("ab\ncd"), 2, 3).1, (0, 2)); // on the newline
+        assert_eq!(wrap_input(&chars("ab\ncd"), 3, 3).1, (1, 0)); // start of the second line
+    }
+
+    #[test]
+    fn cursor_after_a_full_row_starts_the_next() {
+        let (rows, at) = wrap_input(&chars("abc"), 3, 3);
+        assert_eq!(rows, ["abc", ""]);
+        assert_eq!(at, (1, 0));
+        assert_eq!(wrap_input(&[], 0, 3), (vec![String::new()], (0, 0)));
+    }
+
+    #[test]
+    fn input_box_grows_then_stops() {
+        assert_eq!(input_rows(&chars("hi"), 20), 1);
+        assert_eq!(input_rows(&chars("a\nb\nc"), 20), 3);
+        assert_eq!(input_rows(&chars(&"x\n".repeat(30)), 20), INPUT_MAX_ROWS as u16);
+    }
 }
