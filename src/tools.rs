@@ -2,6 +2,7 @@
 
 use crate::Res;
 use crate::agent::Ev;
+use crate::edit;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,7 +54,9 @@ pub fn specs() -> Value {
     json!([
         f("run_shell",
           "Run a Windows PowerShell 5.1 command in the working directory and return its output and exit code. \
-           The user approves each command.",
+           The user approves each command. PowerShell is not bash: there is no && or || (use `a; if ($?) { b }`), \
+           no < or << (pipe with Get-Content), and environment variables are $env:NAME. Put literal text in \
+           single quotes. To create or change files, use write_file and edit_file rather than shell commands.",
           json!({"command": {"type": "string"},
                  "timeout_secs": {"type": "integer", "description": "Default 120, at most 600."}}),
           &["command"]),
@@ -86,6 +89,14 @@ pub fn specs() -> Value {
           "Find files whose path relative to the working directory matches a glob, such as \"**/*.rs\" or \
            \"src/*.toml\". Skips .git, target and node_modules.",
           json!({"pattern": {"type": "string"},
+                 "max_results": {"type": "integer", "description": "Default 100."}}),
+          &["pattern"]),
+        f("grep",
+          "Search file contents for plain text (not a regular expression) and return matching lines as \
+           path:line: text. Skips .git, target, node_modules and binary files.",
+          json!({"pattern": {"type": "string", "description": "Text to look for, matched literally."},
+                 "glob": {"type": "string", "description": "Only search files whose path matches, e.g. \"src/**/*.rs\"."},
+                 "ignore_case": {"type": "boolean"},
                  "max_results": {"type": "integer", "description": "Default 100."}}),
           &["pattern"]),
         f("tree",
@@ -140,7 +151,13 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
         "write_file" => {
             let path = resolve(cwd, &s("path")?);
             let content = s("content")?;
-            let existing = std::fs::read_to_string(&path).ok().map(|t| t.lines().count());
+            let old_text = std::fs::read_to_string(&path).ok();
+            // An existing CRLF file stays CRLF.
+            let content = match &old_text {
+                Some(t) if t.contains("\r\n") => content.replace("\r\n", "\n").replace('\n', "\r\n"),
+                _ => content,
+            };
+            let existing = old_text.map(|t| t.lines().count());
             if let Some(n) = existing {
                 if n > BIG_FILE_LINES && !args["force"].as_bool().unwrap_or(false) {
                     return Err(format!(
@@ -186,18 +203,23 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
             }
 
             // Apply each edit to the result of the previous one, and write only if all of them match.
-            let mut text = std::fs::read_to_string(&path)?;
+            // Matching uses \n line endings; the file gets its own endings back when written.
+            let raw = std::fs::read_to_string(&path)?;
+            let crlf = raw.contains("\r\n");
+            let mut text = raw.replace("\r\n", "\n");
             let mut total = 0;
+            let mut notes = Vec::new();
             for (i, (old, new, all)) in edits.iter().enumerate() {
-                let n = text.matches(old.as_str()).count();
-                if n == 0 {
-                    return Err(format!("{}old_string not found; read the file and copy the text exactly", at(i)).into());
+                let a = edit::apply(&text, &old.replace("\r\n", "\n"), &new.replace("\r\n", "\n"), *all)
+                    .map_err(|e| format!("{}{e}", at(i)))?;
+                if let Some(note) = a.note {
+                    notes.push(format!("{}{note}", at(i)));
                 }
-                if n > 1 && !all {
-                    return Err(format!("{}old_string occurs {n} times; add surrounding lines or set replace_all", at(i)).into());
-                }
-                text = text.replace(old.as_str(), new);
-                total += n;
+                text = a.text;
+                total += a.count;
+            }
+            if crlf {
+                text = text.replace('\n', "\r\n");
             }
 
             let count = if edits.len() == 1 { String::new() } else { format!(" ({} edits)", edits.len()) };
@@ -209,7 +231,12 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
                 return Ok(no);
             }
             std::fs::write(&path, text)?;
-            Ok(format!("edited {} ({total} replacement{})", path.display(), if total == 1 { "" } else { "s" }))
+            let mut msg = format!("edited {} ({total} replacement{})", path.display(), if total == 1 { "" } else { "s" });
+            for note in notes {
+                ui.show(Ev::Notice(note.clone()));
+                msg.push_str(&format!("\nnote: {note}"));
+            }
+            Ok(msg)
         }
         "list_dir" => {
             let path = path_arg("path");
@@ -248,6 +275,51 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
                 found.push(format!("... (more than {max} matches)"));
             }
             Ok(if found.is_empty() { "no matches".into() } else { found.join("\n") })
+        }
+        "grep" => {
+            let pattern = s("pattern")?;
+            if pattern.is_empty() {
+                return Err("pattern is empty".into());
+            }
+            let ignore_case = args["ignore_case"].as_bool().unwrap_or(false);
+            let max = args["max_results"].as_u64().unwrap_or(100) as usize;
+            let glob = match args["glob"].as_str() {
+                Some(g) => Some(globset::Glob::new(g).map_err(|e| format!("bad glob: {e}"))?.compile_matcher()),
+                None => None,
+            };
+            ui.show(Ev::Notice(format!("grep {pattern}")));
+            let fold = |s: &str| if ignore_case { s.to_lowercase() } else { s.to_string() };
+            let needle = fold(&pattern);
+            let mut hits = Vec::new();
+            let files = walkdir::WalkDir::new(cwd)
+                .into_iter()
+                .filter_entry(|e| !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+                .flatten()
+                .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() < 2_000_000));
+            'files: for e in files {
+                let rel = e.path().strip_prefix(cwd).unwrap_or(e.path()).to_string_lossy().replace('\\', "/");
+                if glob.as_ref().is_some_and(|g| !g.is_match(&rel)) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(e.path()) else { continue };
+                if bytes.iter().take(8000).any(|&b| b == 0) {
+                    continue; // binary
+                }
+                for (n, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                    if fold(line).contains(&needle) {
+                        let line: String = line.trim_end().chars().take(300).collect();
+                        hits.push(format!("{rel}:{}: {line}", n + 1));
+                        if hits.len() > max {
+                            break 'files;
+                        }
+                    }
+                }
+            }
+            if hits.len() > max {
+                hits.truncate(max);
+                hits.push(format!("... (more than {max} matches; narrow it with glob)"));
+            }
+            Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
         }
         "tree" => {
             let path = path_arg("path");
@@ -307,11 +379,26 @@ fn human_size(n: u64) -> String {
     }
 }
 
-fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> Res<String> {
-    // PowerShell 5.1 writes the OEM code page to a pipe unless told otherwise.
-    let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {cmd}");
+/// Mistakes PowerShell reports in its own words, and what to do instead.
+const SHELL_HINTS: &[(&str, &str)] = &[
+    ("is not a valid statement separator", "PowerShell 5.1 has no && or ||. Use `a; b`, or `a; if ($?) { b }` to run b only if a worked."),
+    ("The '<' operator is reserved", "PowerShell has no < redirection or << here-documents. Pipe with `Get-Content f | cmd`, or write text with write_file."),
+    ("is not recognized as the name of a cmdlet", "No such command in PowerShell 5.1. Equivalents: grep → the grep tool or Select-String; touch → New-Item; rm -rf → Remove-Item -Recurse -Force; which → Get-Command; export X=1 → $env:X = '1'."),
+    ("Missing argument in parameter list", "Check the quoting: use single quotes for literal text, and double quotes only where $variables should expand."),
+];
+
+pub fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> Res<String> {
+    // PowerShell 5.1 writes the OEM code page to a pipe unless told otherwise, and progress bars as noise on stderr.
+    let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n{cmd}");
+    // -EncodedCommand passes the script as base64 UTF-16. With -Command, Windows' command-line parsing
+    // strips or mangles the script's double quotes before PowerShell sees them.
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64(&utf16);
+    if encoded.len() > 30_000 {
+        return Err("the command is too long for one shell call; write a script with write_file and run that".into());
+    }
     let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -350,8 +437,26 @@ fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> Res<String> {
         text.push_str("\n[stderr]\n");
         text.push_str(&stderr);
     }
+    for (needle, hint) in SHELL_HINTS {
+        if text.contains(needle) {
+            text.push_str(&format!("\n[hint] {hint}"));
+        }
+    }
     text.push_str(&format!("\n[exit code {}]", status.code().unwrap_or(-1)));
     Ok(text)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = |i: usize| *chunk.get(i).unwrap_or(&0) as u32;
+        let n = b(0) << 16 | b(1) << 8 | b(2);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { TABLE[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
 }
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
@@ -410,6 +515,48 @@ mod tests {
         let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         (result, after)
+    }
+
+    #[test]
+    fn base64_matches_known_values() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn crlf_file_keeps_crlf() {
+        let (r, after) = edit("crlf", "a\r\nb\r\nc\r\n", json!({"old_string": "a\nb", "new_string": "x\ny"}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(after, "x\r\ny\r\nc\r\n");
+    }
+
+    #[test]
+    fn shell_keeps_double_quotes() {
+        let out = run_shell(&std::env::temp_dir(), r#"Write-Output 'say "hi" now'"#, Duration::from_secs(60)).unwrap();
+        assert!(out.contains(r#"say "hi" now"#), "{out}");
+    }
+
+    #[test]
+    fn shell_hints_at_double_ampersand() {
+        let out = run_shell(&std::env::temp_dir(), "echo a && echo b", Duration::from_secs(60)).unwrap();
+        assert!(out.contains("[hint] PowerShell 5.1 has no &&"), "{out}");
+    }
+
+    #[test]
+    fn grep_finds_lines() {
+        let dir = std::env::temp_dir().join(format!("harness-test-{}-grep", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn one() {}\nfn Two() {}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "two\n").unwrap();
+        let call = |args: Value| {
+            run(&dir, &ToolCall { id: "1".into(), name: "grep".into(), args: args.to_string() }, &Yes).unwrap()
+        };
+        assert_eq!(call(json!({"pattern": "two", "ignore_case": true, "glob": "src/*.rs"})), "src/a.rs:2: fn Two() {}");
+        assert_eq!(call(json!({"pattern": "nothing"})), "no matches");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

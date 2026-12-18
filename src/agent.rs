@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Model/tool round trips allowed for one user message.
 const MAX_ROUNDS: usize = 50;
@@ -24,6 +24,11 @@ const KEEP_RECENT: usize = 8;
 /// Rough characters per token, on the low side so the estimate errs high.
 const CHARS_PER_TOKEN: u64 = 3;
 const SUMMARY_TOKENS: u64 = 3000;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Lines of check output passed to the model; the first errors are the ones that matter.
+const CHECK_LINES: usize = 60;
+/// Times a turn may be sent back because the check still fails.
+const MAX_CHECK_RETRIES: usize = 2;
 
 const SUMMARY_REQUEST: &str = "Your context window is nearly full, so this conversation will now be replaced by \
 the summary you write here. Write it so that you can carry on without the original messages: the user's requests \
@@ -42,6 +47,8 @@ pub struct Config {
     pub url: String,
     pub model: String,
     pub cwd: PathBuf,
+    /// Run after every round that changes files, such as `cargo build`.
+    pub check: Option<String>,
 }
 
 /// What the server and machine told us at startup.
@@ -125,6 +132,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
             known_tokens: 0,
             known_len: 0,
             queued: RefCell::new(Vec::new()),
+            check_failure: None,
         };
         while let Ok(msg) = agent.rx.recv() {
             match msg {
@@ -173,6 +181,8 @@ struct Agent {
     known_len: usize,
     /// Messages the user sent while a turn was running, waiting for the next model call.
     queued: RefCell<Vec<String>>,
+    /// The report of the last check, while it fails.
+    check_failure: Option<String>,
 }
 
 #[derive(Default)]
@@ -220,6 +230,39 @@ impl Agent {
 
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Relaxed)
+    }
+
+    /// Runs the check command and returns a report for the model, or None when there is no check.
+    fn run_check(&mut self) -> Option<String> {
+        let cmd = self.cfg.check.clone()?;
+        self.send(Ev::ToolCall(format!("check: {cmd}")));
+        let out = tools::run_shell(&self.cfg.cwd, &cmd, CHECK_TIMEOUT).unwrap_or_else(|e| format!("could not run it: {e}"));
+        let (body, exit) = match out.trim_end().rsplit_once("\n[exit code ") {
+            Some((body, code)) => (body.trim().to_string(), code.trim_end_matches(']').to_string()),
+            None => (out.trim().to_string(), "unknown".into()),
+        };
+        let lines: Vec<&str> = body.lines().collect();
+        let mut shown = lines.iter().take(CHECK_LINES).copied().collect::<Vec<_>>().join("\n");
+        if lines.len() > CHECK_LINES {
+            shown.push_str(&format!("\n... {} more lines", lines.len() - CHECK_LINES));
+        }
+
+        let report = if exit != "0" {
+            self.send(Ev::Warn("check failed".into()));
+            self.send(Ev::ToolOutput(shown.lines().take(15).collect::<Vec<_>>().join("\n")));
+            let r = format!("[automatic check `{cmd}`: FAILED (exit code {exit}). Fix this before anything else.]\n{shown}");
+            self.check_failure = Some(r.clone());
+            r
+        } else if body.is_empty() {
+            self.send(Ev::Notice("check passed".into()));
+            self.check_failure = None;
+            format!("[automatic check `{cmd}`: passed]")
+        } else {
+            self.send(Ev::Notice("check passed, with output (warnings?)".into()));
+            self.check_failure = None;
+            format!("[automatic check `{cmd}`: passed, with this output. Fix any warnings.]\n{shown}")
+        };
+        Some(report)
     }
 
     /// Output limit for one reply: MAX_TOKENS, or a quarter of a small context window.
@@ -318,9 +361,12 @@ impl Agent {
 
     /// Runs model/tool rounds until the model replies without calling a tool.
     fn run_turn(&mut self) -> Res<()> {
+        let mut checked = false;
+        let mut retries = 0;
         for _ in 0..MAX_ROUNDS {
             self.compact(false)?;
             let start = Instant::now();
+            let mut changed = false;
             let reply = self.stream()?;
             let usage = (reply.usage["prompt_tokens"].as_u64(), reply.usage["completion_tokens"].as_u64());
 
@@ -353,6 +399,16 @@ impl Agent {
                 if self.deliver_queued() {
                     continue;
                 }
+                // Finishing with a check this turn broke: send it back, a limited number of times.
+                if let Some(failure) = self.check_failure.clone().filter(|_| checked && retries < MAX_CHECK_RETRIES) {
+                    retries += 1;
+                    self.send(Ev::Warn("the check still fails, so the model is asked to fix it".into()));
+                    self.messages.push(json!({"role": "user", "content": format!(
+                        "[harness] You finished, but the automatic check still fails:\n{failure}\n\n\
+                         Fix it. If you cannot, say exactly what is wrong and why."
+                    )}));
+                    continue;
+                }
                 return Ok(());
             }
             if cut_off {
@@ -369,6 +425,9 @@ impl Agent {
                 } else {
                     tools::run(&self.cfg.cwd, call, &*self).unwrap_or_else(|e| format!("error: {e}"))
                 };
+                let wrote = matches!(call.name.as_str(), "edit_file" | "write_file")
+                    && (result.starts_with("edited ") || result.starts_with("wrote "));
+                changed |= wrote;
                 self.messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": tools::truncate(&result)}));
             }
             if self.cancelled() {
@@ -378,6 +437,16 @@ impl Agent {
             }
             if cut_off {
                 return Ok(());
+            }
+            // After file changes, the check's result rides along with the last tool result.
+            if changed {
+                if let Some(report) = self.run_check() {
+                    checked = true;
+                    if let Some(last) = self.messages.last_mut() {
+                        let text = last["content"].as_str().unwrap_or("").to_string();
+                        last["content"] = json!(format!("{text}\n\n{report}"));
+                    }
+                }
             }
             // The model sees messages sent while it worked alongside these tool results.
             self.deliver_queued();
@@ -396,6 +465,14 @@ impl Agent {
             "stream_options": {"include_usage": true},
             "max_tokens": self.reply_limit(),
         });
+        // Sampling from the Qwen3.6 model card: its "precise coding" set when thinking, its instruct set otherwise.
+        // presence_penalty stays 0 in both: it pushes away from tokens already used, and code repeats names.
+        let (temperature, top_p) = if self.shared.think.load(Relaxed) { (0.6, 0.95) } else { (0.7, 0.8) };
+        body["temperature"] = json!(temperature);
+        body["top_p"] = json!(top_p);
+        body["top_k"] = json!(20);
+        body["min_p"] = json!(0.0);
+        body["presence_penalty"] = json!(0.0);
         if !self.shared.think.load(Relaxed) {
             body["reasoning_effort"] = json!("none");
         } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
@@ -510,6 +587,12 @@ may be replaced by a summary, so read a file again rather than relying on an old
         date = today(),
         cwd = cfg.cwd.display(),
     );
+    if let Some(check) = &cfg.check {
+        s.push_str(&format!(
+            "\n\nAfter each step in which you change files, the harness runs `{check}` itself and adds the result to \
+your last tool result. You do not need to run it. If it fails, fixing it comes before anything else."
+        ));
+    }
     if let Ok(notes) = std::fs::read_to_string(cfg.cwd.join("AGENTS.md")) {
         s.push_str("\n\n# Project notes from AGENTS.md in the working directory\n\n");
         s.push_str(&notes);

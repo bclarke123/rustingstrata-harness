@@ -4,6 +4,7 @@
 //! the full-screen TUI (tui.rs) in a terminal, or a line-based mode (plain.rs) when input is piped.
 
 mod agent;
+mod edit;
 mod md;
 mod plain;
 mod server;
@@ -26,7 +27,9 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
   --yolo        run commands and file changes without asking
   --plain       line-based mode instead of the full-screen UI (automatic when input is piped)
   --no-serve    do not start RustingStrata if the server is not running
-  --ctx N       act as if the context window were N tokens (compacts sooner; for testing)";
+  --ctx N       act as if the context window were N tokens (compacts sooner; for testing)
+  --check CMD   command run after each step that changes files (default: cargo build, when there is a Cargo.toml)
+  --no-check    no automatic check";
 
 struct Opts {
     cfg: Config,
@@ -75,7 +78,12 @@ fn main() {
 
 fn parse_args() -> Res<Opts> {
     let mut opts = Opts {
-        cfg: Config { url: "http://127.0.0.1:8080/v1".into(), model: "local".into(), cwd: std::env::current_dir()? },
+        cfg: Config {
+            url: "http://127.0.0.1:8080/v1".into(),
+            model: "local".into(),
+            cwd: std::env::current_dir()?,
+            check: None,
+        },
         think: false,
         think_budget: agent::DEFAULT_THINK_BUDGET,
         yolo: false,
@@ -83,6 +91,8 @@ fn parse_args() -> Res<Opts> {
         serve: true,
         ctx: None,
     };
+    let mut check: Option<String> = None;
+    let mut no_check = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         // --think takes an optional number.
@@ -107,6 +117,8 @@ fn parse_args() -> Res<Opts> {
             "--yolo" => opts.yolo = true,
             "--plain" => opts.plain = true,
             "--no-serve" => opts.serve = false,
+            "--check" => check = Some(value()?),
+            "--no-check" => no_check = true,
             "--ctx" => opts.ctx = Some(value()?.parse().map_err(|_| "--ctx needs a number of tokens")?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -115,5 +127,13 @@ fn parse_args() -> Res<Opts> {
             _ => return Err(format!("unknown argument: {a}").into()),
         }
     }
+    // A Rust project gets `cargo build` after each change unless told otherwise. Short messages save context.
+    let cargo = opts.cfg.cwd.join("Cargo.toml").exists();
+    opts.cfg.check = match (no_check, check) {
+        (true, _) => None,
+        (false, Some(c)) => Some(c),
+        (false, None) if cargo => Some("cargo build --quiet --message-format short".into()),
+        _ => None,
+    };
     Ok(opts)
 }
