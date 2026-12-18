@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Model/tool round trips allowed for one user message.
 const MAX_ROUNDS: usize = 250;
+/// Tool rounds between reminders of the plan.
+const PLAN_EVERY: usize = 6;
 /// Output limit for one reply, in tokens; small context windows get a quarter of the window instead.
 const MAX_TOKENS: u64 = 16384;
 /// Compact when the conversation plus room for one reply passes this share of the context window.
@@ -178,6 +180,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
             queued: RefCell::new(Vec::new()),
             check_failure: None,
             plan: Vec::new(),
+            rounds_since_plan: 0,
             subagents: RefCell::new(HashMap::new()),
         };
         while let Ok(msg) = agent.rx.recv() {
@@ -205,6 +208,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
                 ToAgent::Reset => {
                     agent.queued.borrow_mut().clear();
                     agent.plan.clear();
+                    agent.rounds_since_plan = 0;
                     agent.messages.truncate(1);
                     agent.known_tokens = 0;
                     agent.known_len = 0;
@@ -247,6 +251,8 @@ struct Agent {
     check_failure: Option<String>,
     /// The model's plan from the todo tool. It survives compaction, since it isn't part of `messages`.
     plan: Vec<todo::Item>,
+    /// Tool rounds since the model last saw its plan.
+    rounds_since_plan: usize,
     /// Active subagents: id → (sender to subagent, shared receiver for subagent events).
     subagents: RefCell<HashMap<String, (Sender<String>, Arc<Mutex<Receiver<Ev>>>)>>,
 }
@@ -587,11 +593,34 @@ impl Agent {
 
     /// The todo tool: replaces the plan and shows it.
     fn set_plan(&mut self, call: &ToolCall) -> Res<String> {
-        let args: Value = serde_json::from_str(&call.args).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
+        let args = tools::parse_args(&call.args)?;
         self.plan = todo::parse(&args)?;
         let list = todo::render(&self.plan);
         self.send(Ev::Todo(list.clone()));
         Ok(format!("Plan saved:\n{list}"))
+    }
+
+    /// While the plan has open steps, repeats it after every few tool rounds, so a long task doesn't lose its
+    /// place. It is added to the last tool result and kept there. Anything sent but not kept would make the
+    /// next request differ from what the server cached, and it would read the whole conversation again (the
+    /// model's linear-attention layers can't be rewound to a shared prefix).
+    fn remind_plan(&mut self, calls: &[ToolCall]) {
+        self.rounds_since_plan += 1;
+        if calls.iter().any(|c| c.name == "todo") {
+            // The todo result already shows the plan.
+            self.rounds_since_plan = 0;
+            return;
+        }
+        if self.rounds_since_plan < PLAN_EVERY {
+            return;
+        }
+        let (Some(reminder), Some(last)) = (todo::reminder(&self.plan), self.messages.last_mut()) else { return };
+        if last["role"] != "tool" {
+            return;
+        }
+        let text = last["content"].as_str().unwrap_or("").to_string();
+        last["content"] = json!(format!("{text}\n\n{reminder}"));
+        self.rounds_since_plan = 0;
     }
 
     /// Runs the check command and returns a report for the model, or None when there is no check.
@@ -840,6 +869,7 @@ impl Agent {
                     }
                 }
             }
+            self.remind_plan(&reply.calls);
             // The model sees messages sent while it worked alongside these tool results.
             self.deliver_queued();
         }
@@ -857,13 +887,6 @@ impl Agent {
             "stream_options": {"include_usage": true},
             "max_tokens": self.reply_limit(),
         });
-        // While the plan has open steps, show it last. It is sent with this request only, never stored, so
-        // the conversation (and the server's cache of it) isn't filled with old copies.
-        if let Some(reminder) = todo::reminder(&self.plan) {
-            if let Some(m) = body["messages"].as_array_mut() {
-                m.push(json!({"role": "user", "content": reminder}));
-            }
-        }
         // Sampling from the Qwen3.6 model card: its "precise coding" set when thinking, its instruct set otherwise.
         // presence_penalty stays 0 in both: it pushes away from tokens already used, and code repeats names.
         let (temperature, top_p) = if self.shared.think.load(Relaxed) { (0.6, 0.95) } else { (0.7, 0.8) };

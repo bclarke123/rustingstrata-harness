@@ -1,6 +1,6 @@
 //! The todo tool: a short plan the model keeps for a multi-step task. The plan lives in memory for the session
-//! (nothing is written to the project), and while it has open steps the harness shows it to the model before
-//! each reply, so a small model doesn't lose its place in a long task.
+//! (nothing is written to the project), and while it has open steps the harness repeats it to the model every few
+//! tool rounds, so a small model doesn't lose its place in a long task.
 
 use serde_json::Value;
 
@@ -53,7 +53,7 @@ pub fn render(items: &[Item]) -> String {
     items.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// What the model is shown before each reply while the plan has open steps.
+/// What the model is shown every few tool rounds while the plan has open steps.
 pub fn reminder(items: &[Item]) -> Option<String> {
     let current = items
         .iter()

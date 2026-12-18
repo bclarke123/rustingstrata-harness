@@ -123,12 +123,27 @@ pub fn specs(shell: &Shell) -> Value {
     ])
 }
 
-pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
-    let raw = if call.args.trim().is_empty() { "{}" } else { &call.args };
-    let mut args: Value = serde_json::from_str(raw).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
+/// A tool call's arguments as a JSON object. Unreadable arguments usually mean the call itself was malformed,
+/// often a very long one, so the error says to try again smaller rather than only "invalid JSON".
+pub fn parse_args(raw: &str) -> Res<Value> {
+    let raw = if raw.trim().is_empty() { "{}" } else { raw };
+    let args: Value = serde_json::from_str(raw).map_err(|e| {
+        format!(
+            "the arguments of this call could not be read ({e}); they arrived as {} characters: {}. The call was \
+             probably malformed. Send it again, written carefully; if it was long, split it into smaller calls \
+             (for edit_file, a few short edits instead of one large one).",
+            raw.chars().count(),
+            raw.chars().take(80).collect::<String>()
+        )
+    })?;
     if !args.is_object() {
         return Err(format!("arguments must be a JSON object, not {raw}").into());
     }
+    Ok(args)
+}
+
+pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
+    let mut args = parse_args(&call.args)?;
     normalize_path(&mut args);
     let sent: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
     let sent = if sent.is_empty() { "none".to_string() } else { sent.join(", ") };
@@ -517,6 +532,15 @@ pub fn truncate(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_arguments_say_to_retry_smaller() {
+        let err = parse_args("{").unwrap_err().to_string();
+        assert!(err.contains("arrived as 1 characters: {"), "{err}");
+        assert!(err.contains("split it into smaller calls"), "{err}");
+        assert!(parse_args("").unwrap().as_object().unwrap().is_empty());
+        assert!(parse_args("[1]").is_err());
+    }
 
     fn test_shell() -> Shell {
         Shell::pick(None).unwrap()

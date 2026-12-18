@@ -3,7 +3,10 @@
 use crate::Res;
 use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};
 use crate::md;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -15,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// Transcript lines kept on screen (before wrapping); older ones scroll away.
 const MAX_LINES: usize = 5000;
+/// Lines moved per notch of the mouse wheel.
+const SCROLL_LINES: usize = 3;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Reasoning lines shown under the header while the model is still thinking.
 const REASONING_TAIL: usize = 3;
@@ -101,7 +106,10 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
 
     // init() enters the alternate screen and raw mode, and restores the terminal on panic.
     let mut terminal = ratatui::init();
+    // Mouse capture, for the scroll wheel. Terminals still select text with Shift held while dragging.
+    execute!(std::io::stdout(), EnableMouseCapture)?;
     let result = app.event_loop(&mut terminal, rx);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -128,8 +136,15 @@ impl App<'_> {
                 last_draw = Instant::now();
             }
             if event::poll(Duration::from_millis(30))? {
-                if let Event::Key(k) = event::read()? {
-                    self.on_key(k);
+                match event::read()? {
+                    Event::Key(k) => self.on_key(k),
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::ScrollUp => self.scroll_back += SCROLL_LINES,
+                        MouseEventKind::ScrollDown => self.scroll_back = self.scroll_back.saturating_sub(SCROLL_LINES),
+                        // Mouse moves and clicks change nothing, so they don't need a redraw.
+                        _ => continue,
+                    },
+                    _ => {}
                 }
                 dirty = true;
             }
