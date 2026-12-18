@@ -568,8 +568,8 @@ impl App<'_> {
         let visible: String = lines.join("\n");
 
         // Build styled lines for the paragraph.
-        let styled_lines: Vec<Line> = visible.split('\n').map(|l| Line::raw(l.to_string())).collect();
-        let para = Paragraph::new(styled_lines);
+        let styled_lines: Vec<Line> = visible.split('\n').map(|l| Line::styled(l.to_string(), Style::new().fg(Color::White))).collect();
+        let para = Paragraph::new(styled_lines).style(Style::default().bg(Color::DarkGray));
         f.render_widget(para, area);
         f.render_widget(block, area);
         // Cursor position: x = cursor_col within inner, y = cursor_line within inner.
