@@ -96,6 +96,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                 }
                 Ev::ToolOutput(s) => s.lines().for_each(|l| out.line(DIM, &format!("  {l}"))),
                 Ev::Notice(s) => out.line(DIM, &s),
+                Ev::Preparing(_) => {}
                 Ev::Warn(s) => out.line(YELLOW, &s),
                 Ev::Error(s) => out.line(RED, &format!("error: {s}")),
                 Ev::Usage { prompt, generated, secs } => {

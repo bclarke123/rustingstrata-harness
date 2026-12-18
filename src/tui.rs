@@ -80,6 +80,8 @@ struct App<'a> {
     rate: Option<f64>,
     /// Steps done and total in the model's plan.
     plan: Option<(usize, usize)>,
+    /// The tool the model is writing a call to, shown by the spinner until the call runs.
+    preparing: Option<String>,
     quit: bool,
 }
 
@@ -101,6 +103,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         ctx_used: 0,
         rate: None,
         plan: None,
+        preparing: None,
         quit: false,
     };
     app.push(Kind::Info, format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
@@ -175,7 +178,11 @@ impl App<'_> {
     }
 
     fn on_event(&mut self, ev: Ev) {
+        if !matches!(ev, Ev::Preparing(_) | Ev::Usage { .. }) {
+            self.preparing = None;
+        }
         match ev {
+            Ev::Preparing(name) => self.preparing = Some(name),
             Ev::Reasoning(s) => self.stream(Kind::Reasoning, &s),
             Ev::Text(s) => self.stream(Kind::Assistant, &s),
             Ev::ToolCall(s) => self.push(Kind::Tool, s),
@@ -507,7 +514,8 @@ impl App<'_> {
             State::Busy => {
                 let t = self.busy_since.elapsed();
                 let frame = SPINNER[(t.as_millis() / 100) as usize % SPINNER.len()];
-                spans.push(Span::styled(format!("  {frame} working {}s", t.as_secs()), Style::new().fg(Color::Cyan)));
+                let doing = self.preparing.as_ref().map_or("working".to_string(), |n| format!("writing {n} call"));
+                spans.push(Span::styled(format!("  {frame} {doing} {}s", t.as_secs()), Style::new().fg(Color::Cyan)));
             }
             State::Approval => spans.push(Span::styled("  waiting for your approval", Style::new().fg(Color::Yellow).bold())),
             State::Idle => {}

@@ -140,6 +140,9 @@ pub enum Ev {
     ToolCall(String),
     Diff { old: String, new: String },
     ToolOutput(String),
+    /// The model has started writing a call to this tool; its arguments are still streaming. Shown only
+    /// while it lasts, since a long call (a whole file for write_file) can take a while.
+    Preparing(String),
     Notice(String),
     Warn(String),
     Error(String),
@@ -434,7 +437,7 @@ impl Agent {
                             let c = &mut reply_calls[i];
                             if let Some(cid) = tc["id"].as_str() { c.0 = cid.to_string(); }
                             if let Some(n) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
-                                if c.1.is_empty() { ui.show(Ev::Notice(format!("preparing {n} …"))); }
+                                if c.1.is_empty() { ui.show(Ev::Preparing(n.to_string())); }
                                 c.1.push_str(n);
                             }
                             if let Some(a) = tc["function"]["arguments"].as_str() {
@@ -948,7 +951,7 @@ impl Agent {
                 if let Some(n) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
                     // Arguments can take a long time to stream (a whole file for write_file), so say what is coming.
                     if c.name.is_empty() {
-                        self.send(Ev::Notice(format!("preparing {n} …")));
+                        self.send(Ev::Preparing(n.to_string()));
                     }
                     c.name.push_str(n);
                 }
