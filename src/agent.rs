@@ -406,6 +406,7 @@ impl Agent {
                     let mut reply_content = String::new();
                     let mut reply_calls: Vec<(String, String, String)> = Vec::new(); // id, name, args
                     let mut reply_reasoning = String::new();
+                    let mut finish = String::new();
 
                     for line in BufReader::new(resp.into_body().into_reader()).lines() {
                         let line = match line {
@@ -420,6 +421,9 @@ impl Agent {
                             return;
                         }
                         let choice = &v["choices"][0];
+                        if let Some(f) = choice["finish_reason"].as_str() {
+                            finish = f.to_string();
+                        }
                         let delta = &choice["delta"];
                         if let Some(r) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
                             reply_reasoning.push_str(r);
@@ -451,14 +455,22 @@ impl Agent {
                     if !reply_reasoning.is_empty() {
                         msg["reasoning_content"] = json!(reply_reasoning);
                     }
-                    for (cid, name, args) in &reply_calls {
-                        msg["tool_calls"] = json!([{
-                            "id": cid,
-                            "type": "function",
-                            "function": {"name": name, "arguments": args}
-                        }]);
+                    // A call the server couldn't parse in the end (see run_turn) is not run.
+                    let malformed = !reply_calls.is_empty() && finish == "stop";
+                    if malformed {
+                        reply_calls.clear();
+                    }
+                    if !reply_calls.is_empty() {
+                        msg["tool_calls"] = reply_calls
+                            .iter()
+                            .map(|(cid, name, args)| json!({"id": cid, "type": "function", "function": {"name": name, "arguments": args}}))
+                            .collect();
                     }
                     messages.push(msg);
+                    if malformed {
+                        messages.push(json!({"role": "user", "content": malformed_call_note(&reply_content)}));
+                        continue;
+                    }
 
                     // Run tool calls.
                     if reply_calls.is_empty() {
@@ -765,8 +777,15 @@ impl Agent {
             self.compact(false)?;
             let start = Instant::now();
             let mut changed = false;
-            let reply = self.stream()?;
+            let mut reply = self.stream()?;
             let usage = (reply.usage["prompt_tokens"].as_u64(), reply.usage["completion_tokens"].as_u64());
+            // RustingStrata streams a call's arguments while they are written, but when it can't parse the finished
+            // call it sends the call's text as content and finishes with "stop". What was streamed of such a call
+            // (often just "{") is not a call to run.
+            let malformed = !reply.calls.is_empty() && reply.finish == "stop";
+            if malformed {
+                reply.calls.clear();
+            }
 
             let mut msg = json!({"role": "assistant", "content": reply.content});
             // Qwen3.6 is trained to use its earlier reasoning. Sending it back also keeps the history identical
@@ -792,6 +811,11 @@ impl Agent {
                 self.send(Ev::Warn("cancelled".into()));
                 self.discard_queued();
                 return Ok(());
+            }
+            if malformed {
+                self.send(Ev::Warn("the tool call was malformed, so it was not run; the model is asked to send it again".into()));
+                self.messages.push(json!({"role": "user", "content": malformed_call_note(&reply.content)}));
+                continue;
             }
             let cut_off = reply.finish == "length";
             if reply.calls.is_empty() {
@@ -1001,6 +1025,30 @@ impl Ui for Agent {
     }
 }
 
+/// Tells the model its tool call could not be read, and what looks wrong in it.
+fn malformed_call_note(content: &str) -> String {
+    let call = content.rfind("<tool_call>").map_or(content, |i| &content[i..]);
+    let opened = call.matches("<parameter=").count();
+    let closed = call.matches("</parameter>").count();
+    let problem = if opened > closed {
+        format!("it opens {opened} <parameter=...> but closes only {closed} with </parameter>")
+    } else if !call.contains("<function=") {
+        "it has no <function=name> line".to_string()
+    } else if !call.contains("</function>") {
+        "it does not end with </function>".to_string()
+    } else if !call.contains("</tool_call>") {
+        "it does not end with </tool_call>".to_string()
+    } else {
+        "something in it is out of place".to_string()
+    };
+    format!(
+        "[harness] Your last tool call could not be read, so it was not run: {problem}. Write every parameter as \
+         <parameter=name>, the value on the next lines, then </parameter>; all of them inside <function=name> ... \
+         </function>, inside <tool_call> ... </tool_call>. Send the call again. For edit_file, a single path, \
+         old_string and new_string is the safest form."
+    )
+}
+
 /// The system prompt's text. Placeholders such as {model} are filled in by `system_prompt`.
 const PROMPT: &str = include_str!("prompt.md");
 
@@ -1105,6 +1153,15 @@ fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_call_note_names_the_problem() {
+        let unclosed = "Let me edit.\n<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/a.rs\n</parameter>\n\
+                        <parameter=edits>\n[]\n</function>\n</tool_call>";
+        assert!(malformed_call_note(unclosed).contains("opens 2 <parameter=...> but closes only 1"));
+        let no_end = "<tool_call>\n<function=grep>\n<parameter=pattern>\nx\n</parameter>\n</tool_call>";
+        assert!(malformed_call_note(no_end).contains("does not end with </function>"));
+    }
 
     /// A typo in prompt.md, like {modle}, would otherwise reach the model as literal text.
     #[test]
