@@ -23,8 +23,8 @@ const SCROLL_LINES: usize = 3;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Reasoning lines shown under the header while the model is still thinking.
 const REASONING_TAIL: usize = 3;
-const HELP: &str = "Enter sends (also while it works: the model sees it after its current step) · Up/Down recall
-PgUp/PgDn scroll · Ctrl+End jumps to the bottom · Ctrl+R shows or folds reasoning
+const HELP: &str = "Enter sends (also while it works: the model sees it after its current step) · Shift+Enter adds a newline
+Up/Down recall · PgUp/PgDn scroll · Ctrl+End jumps to the bottom · Ctrl+R shows or folds reasoning
 Esc cancels the current reply · Ctrl+C cancels, or quits when idle
 /think toggles reasoning · /think N caps it at N tokens per reply (0 = no cap) · /yolo auto-approve on/off
 /preserve toggles sending earlier reasoning back to the model
@@ -67,6 +67,8 @@ struct App<'a> {
     show_reasoning: bool,
     input: Vec<char>,
     cursor: usize,
+    /// Line of the cursor within the multi-line input area.
+    cursor_line: usize,
     history: Vec<String>,
     hist_pos: Option<usize>,
     /// Lines scrolled up from the bottom; 0 follows new output.
@@ -90,6 +92,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         show_reasoning: false,
         input: Vec::new(),
         cursor: 0,
+        cursor_line: 0,
         history: Vec::new(),
         hist_pos: None,
         scroll_back: 0,
@@ -260,6 +263,10 @@ impl App<'_> {
         // AltGr arrives as Ctrl+Alt on Windows, and types characters.
         let typing = !ctrl || k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input.insert(self.cursor, '\n');
+                self.cursor += 1;
+            }
             KeyCode::Enter => self.submit(),
             KeyCode::Char(c) if typing => {
                 self.input.insert(self.cursor, c);
@@ -300,6 +307,7 @@ impl App<'_> {
     fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.cursor_line = 0;
         self.hist_pos = None;
     }
 
@@ -518,12 +526,51 @@ impl App<'_> {
         };
         let block = Block::bordered().title(title).border_style(Style::new().fg(color));
         let inner = block.inner(area);
-        // Scroll the line sideways so the cursor stays visible.
-        let width = inner.width.max(1) as usize;
-        let start = (self.cursor + 1).saturating_sub(width);
-        let visible: String = self.input.iter().skip(start).take(width).collect();
-        f.render_widget(Paragraph::new(visible).block(block), area);
-        f.set_cursor_position(Position::new(inner.x + (self.cursor - start) as u16, inner.y));
+        let width = inner.width as usize;
+        let input_text: String = self.input.iter().collect();
+
+        // Calculate cursor line from cursor position and input width.
+        let mut cursor_line = 0;
+        let mut cursor_col = 0;
+        let mut chars_seen = 0;
+        for line in input_text.split('\n') {
+            let wraps = if width > 0 {
+                let mut count = 0;
+                for _c in line.chars() {
+                    count += 1;
+                    if count > width { count = 1; }
+                }
+                count
+            } else {
+                0
+            };
+            let segs = (wraps / width).max(1);
+            for _ in 0..segs {
+                let seg_end = chars_seen + width.min(line.len());
+                if self.cursor <= seg_end {
+                    cursor_col = self.cursor - chars_seen;
+                    break;
+                }
+                chars_seen += width;
+            }
+            if self.cursor <= chars_seen {
+                break;
+            }
+            cursor_line += 1;
+        }
+
+        // Visible text: start from cursor line, show up to inner.height lines.
+        let lines: Vec<&str> = input_text.split('\n').skip(cursor_line).take(inner.height as usize).collect();
+        let visible: String = lines.join("\n");
+
+        // Build styled lines for the paragraph.
+        let styled_lines: Vec<Line> = visible.split('\n').map(|l| Line::raw(l.to_string())).collect();
+        let para = Paragraph::new(styled_lines);
+        f.render_widget(para, area);
+        f.render_widget(block, area);
+        // Cursor position: x = cursor_col within inner, y = cursor_line within inner.
+        let col = cursor_col.min(width.saturating_sub(1));
+        f.set_cursor_position(Position::new(inner.x + col as u16, inner.y + cursor_line as u16));
     }
 }
 
