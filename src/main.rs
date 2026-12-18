@@ -14,7 +14,7 @@ use agent::{Config, Shared};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -22,7 +22,7 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
 
   --cwd DIR     folder to work in (default: the current folder)
   --url URL     server base URL (default: http://127.0.0.1:8080/v1)
-  --think       turn the model's reasoning on
+  --think [N]   turn the model's reasoning on, at most N tokens per reply (default 2048; 0 = no limit)
   --yolo        run commands and file changes without asking
   --plain       line-based mode instead of the full-screen UI (automatic when input is piped)
   --no-serve    do not start RustingStrata if the server is not running
@@ -31,6 +31,7 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
 struct Opts {
     cfg: Config,
     think: bool,
+    think_budget: u64,
     yolo: bool,
     plain: bool,
     serve: bool,
@@ -54,6 +55,7 @@ fn main() {
     }
     let shared = Arc::new(Shared {
         think: AtomicBool::new(opts.think),
+        think_budget: AtomicU64::new(opts.think_budget),
         yolo: AtomicBool::new(opts.yolo),
         cancel: AtomicBool::new(false),
     });
@@ -75,13 +77,23 @@ fn parse_args() -> Res<Opts> {
     let mut opts = Opts {
         cfg: Config { url: "http://127.0.0.1:8080/v1".into(), model: "local".into(), cwd: std::env::current_dir()? },
         think: false,
+        think_budget: agent::DEFAULT_THINK_BUDGET,
         yolo: false,
         plain: false,
         serve: true,
         ctx: None,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
+        // --think takes an optional number.
+        if a == "--think" {
+            opts.think = true;
+            if let Some(n) = args.peek().and_then(|s| s.parse().ok()) {
+                opts.think_budget = n;
+                args.next();
+            }
+            continue;
+        }
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
             "--url" => opts.cfg.url = value()?.trim_end_matches('/').to_string(),
@@ -92,7 +104,6 @@ fn parse_args() -> Res<Opts> {
                 let s = p.to_string_lossy();
                 opts.cfg.cwd = PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s));
             }
-            "--think" => opts.think = true,
             "--yolo" => opts.yolo = true,
             "--plain" => opts.plain = true,
             "--no-serve" => opts.serve = false,

@@ -2,10 +2,10 @@
 //!   "what is 2+2?`n/quit" | .\target\debug\harness.exe --plain
 
 use crate::Res;
-use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, ToAgentSender, decline_with};
+use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 struct Out {
     color: bool,
@@ -47,7 +47,7 @@ fn read_line() -> Option<String> {
     }
 }
 
-pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender, rx: &Receiver<Ev>) -> Res<()> {
+pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
     let mut out = Out { color: io::stdout().is_terminal(), mid_line: false };
     out.line("", &format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
     loop {
@@ -62,14 +62,20 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender,
                 out.line(DIM, "new conversation");
                 continue;
             }
-            "/think" | "/yolo" => {
-                let flag = if input == "/think" { &shared.think } else { &shared.yolo };
-                let on = !flag.load(Relaxed);
-                flag.store(on, Relaxed);
-                out.line(DIM, &format!("{} {}", &input[1..], if on { "on" } else { "off" }));
+            "/yolo" => {
+                let on = !shared.yolo.load(Relaxed);
+                shared.yolo.store(on, Relaxed);
+                out.line(DIM, &format!("auto-approve {}", if on { "on" } else { "off" }));
                 continue;
             }
             _ => {}
+        }
+        if let Some(arg) = input.strip_prefix("/think").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            match set_think(shared, Some(arg.trim()).filter(|a| !a.is_empty())) {
+                Ok(msg) => out.line(DIM, &msg),
+                Err(e) => out.line(YELLOW, &e),
+            }
+            continue;
         }
         let msg = if input == "/compact" { ToAgent::Compact } else { ToAgent::User(input) };
         tx.send(msg).map_err(|_| "the agent thread stopped")?;
@@ -117,7 +123,6 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender,
                     }
                     break;
                 }
-                Ev::Incoming(s) => out.line(DIM, &s),
             }
         }
     }

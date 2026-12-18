@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,8 +55,29 @@ pub struct ServerInfo {
 /// Switches the frontend flips while the agent runs.
 pub struct Shared {
     pub think: AtomicBool,
+    /// Most reasoning tokens per reply; the server then ends the thinking. 0 means no limit.
+    pub think_budget: AtomicU64,
     pub yolo: AtomicBool,
     pub cancel: AtomicBool,
+}
+
+pub const DEFAULT_THINK_BUDGET: u64 = 2048;
+
+/// Applies "/think" (toggle) or "/think N" (on, at most N reasoning tokens; 0 = no limit).
+pub fn set_think(shared: &Shared, arg: Option<&str>) -> Result<String, String> {
+    match arg {
+        None => shared.think.store(!shared.think.load(Relaxed), Relaxed),
+        Some(n) => {
+            let n: u64 = n.parse().map_err(|_| format!("/think takes a number of tokens, not '{n}'"))?;
+            shared.think_budget.store(n, Relaxed);
+            shared.think.store(true, Relaxed);
+        }
+    }
+    Ok(match (shared.think.load(Relaxed), shared.think_budget.load(Relaxed)) {
+        (false, _) => "reasoning off".into(),
+        (true, 0) => "reasoning on, no limit".into(),
+        (true, n) => format!("reasoning on, up to {n} tokens per reply"),
+    })
 }
 
 /// Frontend → agent.
@@ -66,9 +88,6 @@ pub enum ToAgent {
     /// The answer to `Ev::NeedApproval`: `None` allows, `Some(text)` is the refusal the model sees.
     Answer(Option<String>),
 }
-
-/// Sender type for ToAgent messages (sync channel allows unbounded buffering).
-pub type ToAgentSender = std::sync::mpsc::SyncSender<ToAgent>;
 
 /// Agent → frontend.
 pub enum Ev {
@@ -84,16 +103,15 @@ pub enum Ev {
     Usage { prompt: u64, generated: u64, secs: f64 },
     NeedApproval,
     TurnDone,
-    /// A message received mid-turn, queued for the next model call.
-    Incoming(String),
 }
 
 pub fn decline_with(text: &str) -> String {
     format!("The user declined this action and said: {text}")
 }
 
-pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (ToAgentSender, Receiver<Ev>) {
-    let (to_agent, agent_rx) = sync_channel(16);
+pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAgent>, Receiver<Ev>) {
+    // Unbounded, so the UI never blocks on send.
+    let (to_agent, agent_rx) = channel();
     let (ev_tx, ev_rx) = channel();
     thread::spawn(move || {
         let system = json!({"role": "system", "content": system_prompt(&cfg, &info)});
@@ -106,11 +124,18 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (ToAgentSend
             messages: vec![system],
             known_tokens: 0,
             known_len: 0,
+            queued: RefCell::new(Vec::new()),
         };
         while let Ok(msg) = agent.rx.recv() {
             match msg {
                 ToAgent::User(text) => {
                     agent.shared.cancel.store(false, Relaxed);
+                    // Anything left queued from the last turn was sent before this message, so it goes first.
+                    // (Not deliver_queued: that would also pull in messages sent after this one.)
+                    let left = std::mem::take(&mut *agent.queued.borrow_mut());
+                    for q in left {
+                        agent.messages.push(json!({"role": "user", "content": q}));
+                    }
                     agent.messages.push(json!({"role": "user", "content": text}));
                     if let Err(e) = agent.run_turn() {
                         agent.send(Ev::Error(e.to_string()));
@@ -124,6 +149,7 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (ToAgentSend
                     agent.send(Ev::TurnDone);
                 }
                 ToAgent::Reset => {
+                    agent.queued.borrow_mut().clear();
                     agent.messages.truncate(1);
                     agent.known_tokens = 0;
                     agent.known_len = 0;
@@ -145,6 +171,8 @@ struct Agent {
     /// The server's exact token count for `messages[..known_len]`, from the last reply's usage.
     known_tokens: u64,
     known_len: usize,
+    /// Messages the user sent while a turn was running, waiting for the next model call.
+    queued: RefCell<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -161,16 +189,32 @@ impl Agent {
         let _ = self.tx.send(ev);
     }
 
-    /// Try to collect any messages waiting on the channel.  Appends User messages to the
-    /// conversation so the next model call sees them, and emits `Ev::Incoming` so the UI
-    /// can show them.  Non-User messages (Reset, Compact, Answer) stay in the channel.
-    fn drain_pending(&mut self) {
+    /// Moves user messages waiting in the channel into `queued`. The UI sends Reset and Compact only
+    /// when idle, and an Answer with no approval pending has nothing to answer, so those are dropped.
+    fn collect_queued(&self) {
         while let Ok(msg) = self.rx.try_recv() {
             if let ToAgent::User(text) = msg {
-                self.send(Ev::Incoming(text.clone()));
-                self.messages.push(json!({"role": "user", "content": text}));
+                self.queued.borrow_mut().push(text);
             }
-            // Reset / Compact / Answer stay for the main loop or approve().
+        }
+    }
+
+    /// Adds queued messages to the conversation. Returns whether there were any.
+    fn deliver_queued(&mut self) -> bool {
+        self.collect_queued();
+        let queued = std::mem::take(&mut *self.queued.borrow_mut());
+        for text in &queued {
+            self.messages.push(json!({"role": "user", "content": text}));
+        }
+        queued.len() > 0
+    }
+
+    /// After a cancel, queued messages are dropped rather than run.
+    fn discard_queued(&self) {
+        self.collect_queued();
+        let n = std::mem::take(&mut *self.queued.borrow_mut()).len();
+        if n > 0 {
+            self.send(Ev::Warn(format!("dropped {n} queued message{}", if n == 1 { "" } else { "s" })));
         }
     }
 
@@ -297,12 +341,17 @@ impl Agent {
 
             if reply.cancelled {
                 self.send(Ev::Warn("cancelled".into()));
+                self.discard_queued();
                 return Ok(());
             }
             let cut_off = reply.finish == "length";
             if reply.calls.is_empty() {
                 if cut_off {
                     self.send(Ev::Warn("reply cut off: it hit the output limit or the context is full".into()));
+                }
+                // Messages sent during this reply get an answer in the same turn.
+                if self.deliver_queued() {
+                    continue;
                 }
                 return Ok(());
             }
@@ -322,14 +371,16 @@ impl Agent {
                 };
                 self.messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": tools::truncate(&result)}));
             }
-            if cut_off || self.cancelled() {
-                if self.cancelled() {
-                    self.send(Ev::Warn("cancelled".into()));
-                }
+            if self.cancelled() {
+                self.send(Ev::Warn("cancelled".into()));
+                self.discard_queued();
                 return Ok(());
             }
-            // Pick up any messages the user sent while we were working.
-            self.drain_pending();
+            if cut_off {
+                return Ok(());
+            }
+            // The model sees messages sent while it worked alongside these tool results.
+            self.deliver_queued();
         }
         self.send(Ev::Warn(format!("stopped after {MAX_ROUNDS} tool rounds")));
         Ok(())
@@ -347,6 +398,8 @@ impl Agent {
         });
         if !self.shared.think.load(Relaxed) {
             body["reasoning_effort"] = json!("none");
+        } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
+            body["thinking_budget"] = json!(budget);
         }
         let resp = ureq::post(&format!("{}/chat/completions", self.cfg.url))
             .header("Content-Type", "application/json")
@@ -422,9 +475,8 @@ impl Ui for Agent {
         loop {
             match self.rx.recv() {
                 Ok(ToAgent::Answer(a)) => return a,
-                Ok(ToAgent::User(text)) => {
-                    self.send(Ev::Incoming(text));
-                }
+                // Typed during an approval prompt without answering it: keep it for the next model call.
+                Ok(ToAgent::User(text)) => self.queued.borrow_mut().push(text),
                 Ok(_) => continue,
                 Err(_) => return Some(DECLINED.into()),
             }

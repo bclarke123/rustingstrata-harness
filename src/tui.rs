@@ -1,7 +1,7 @@
 //! Full-screen terminal UI: a scrolling transcript, a status bar and an input line.
 
 use crate::Res;
-use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, ToAgentSender, decline_with};
+use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};
 use crate::md;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position};
@@ -10,16 +10,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Transcript lines kept on screen (before wrapping); older ones scroll away.
 const MAX_LINES: usize = 5000;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const HELP: &str = "Enter sends · Up/Down recall earlier messages · PgUp/PgDn scroll · Ctrl+End jumps to the bottom
+/// Reasoning lines shown under the header while the model is still thinking.
+const REASONING_TAIL: usize = 3;
+const HELP: &str = "Enter sends (also while it works: the model sees it after its current step) · Up/Down recall
+PgUp/PgDn scroll · Ctrl+End jumps to the bottom · Ctrl+R shows or folds reasoning
 Esc cancels the current reply · Ctrl+C cancels, or quits when idle
-/reset new conversation · /compact summarise to free context · /think reasoning on/off · /yolo auto-approve on/off
-/help · /quit";
+/think toggles reasoning · /think N caps it at N tokens per reply (0 = no cap) · /yolo auto-approve on/off
+/reset new conversation · /compact summarise to free context · /help · /quit";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -38,6 +41,8 @@ enum Kind {
 struct Entry {
     kind: Kind,
     text: String,
+    /// Streamed pieces; the server sends about one token per piece.
+    tokens: usize,
 }
 
 #[derive(PartialEq)]
@@ -50,8 +55,10 @@ enum State {
 struct App<'a> {
     info: &'a ServerInfo,
     shared: &'a Shared,
-    tx: &'a ToAgentSender,
+    tx: &'a Sender<ToAgent>,
     entries: Vec<Entry>,
+    /// Ctrl+R: show reasoning in full instead of folded to one line.
+    show_reasoning: bool,
     input: Vec<char>,
     cursor: usize,
     history: Vec<String>,
@@ -66,12 +73,13 @@ struct App<'a> {
     quit: bool,
 }
 
-pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender, rx: &Receiver<Ev>) -> Res<()> {
+pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
     let mut app = App {
         info,
         shared,
         tx,
         entries: Vec::new(),
+        show_reasoning: false,
         input: Vec::new(),
         cursor: 0,
         history: Vec::new(),
@@ -126,17 +134,20 @@ impl App<'_> {
     }
 
     fn push(&mut self, kind: Kind, text: String) {
-        self.entries.push(Entry { kind, text });
+        self.entries.push(Entry { kind, text, tokens: 0 });
     }
 
     /// Streamed text joins the previous entry when it is of the same kind.
     fn stream(&mut self, kind: Kind, s: &str) {
         match self.entries.last_mut() {
-            Some(e) if e.kind == kind => e.text.push_str(s),
+            Some(e) if e.kind == kind => {
+                e.text.push_str(s);
+                e.tokens += 1;
+            }
             _ => {
                 let s = s.trim_start_matches('\n');
                 if !s.is_empty() {
-                    self.push(kind, s.to_string());
+                    self.entries.push(Entry { kind, text: s.to_string(), tokens: 1 });
                 }
             }
         }
@@ -163,7 +174,6 @@ impl App<'_> {
             }
             Ev::NeedApproval => self.state = State::Approval,
             Ev::TurnDone => self.state = State::Idle,
-            Ev::Incoming(s) => self.push(Kind::Info, s),
         }
     }
 
@@ -178,6 +188,10 @@ impl App<'_> {
         match k.code {
             KeyCode::Char('c') if ctrl => {
                 if self.state == State::Idle { self.quit = true } else { self.cancel() }
+                return;
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.show_reasoning = !self.show_reasoning;
                 return;
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() => {
@@ -267,8 +281,19 @@ impl App<'_> {
         }
         match self.state {
             State::Busy => {
-                let _ = self.tx.send(ToAgent::User(text));
                 self.clear_input();
+                self.history.push(text.clone());
+                if text.starts_with('/') {
+                    // Settings can change mid-turn; anything else waits for the turn to end.
+                    let name = text.split_whitespace().next().unwrap_or("");
+                    if matches!(name, "/think" | "/yolo" | "/help") {
+                        return self.command(&text);
+                    }
+                    return self.push(Kind::Warn, format!("{name} works once the current reply is done"));
+                }
+                self.push(Kind::User, text.clone());
+                self.push(Kind::Info, "queued: the model sees this after its current step".into());
+                let _ = self.tx.send(ToAgent::User(text));
             }
             State::Approval => {
                 self.clear_input();
@@ -315,12 +340,14 @@ impl App<'_> {
                 self.ctx_used = 0;
                 self.push(Kind::Info, "new conversation".into());
             }
-            "/think" | "/yolo" => {
-                let flag = if text.starts_with("/think") { &self.shared.think } else { &self.shared.yolo };
-                let on = !flag.load(Relaxed);
-                flag.store(on, Relaxed);
-                let what = if text.starts_with("/think") { "reasoning" } else { "auto-approve" };
-                self.push(Kind::Info, format!("{what} {}", if on { "on" } else { "off" }));
+            "/think" => match set_think(self.shared, text.split_whitespace().nth(1)) {
+                Ok(msg) => self.push(Kind::Info, msg),
+                Err(e) => self.push(Kind::Warn, e),
+            },
+            "/yolo" => {
+                let on = !self.shared.yolo.load(Relaxed);
+                self.shared.yolo.store(on, Relaxed);
+                self.push(Kind::Info, format!("auto-approve {}", if on { "on" } else { "off" }));
             }
             "/compact" => {
                 self.state = State::Busy;
@@ -369,6 +396,21 @@ impl App<'_> {
             if i > 0 && matches!(e.kind, Kind::User | Kind::Assistant | Kind::Reasoning | Kind::Tool) {
                 out.push(Line::default());
             }
+            if e.kind == Kind::Reasoning && !self.show_reasoning {
+                // Folded: one header line, plus the last few lines while it is still thinking.
+                let live = i + 1 == self.entries.len() && self.state != State::Idle;
+                let header = if live {
+                    format!("▾ thinking · {} tokens", e.tokens)
+                } else {
+                    format!("▸ thought for {} tokens · Ctrl+R shows", e.tokens)
+                };
+                out.push(Line::styled(header, style));
+                if live {
+                    let lines = md::render(e.text.trim_end(), style);
+                    out.extend(lines.into_iter().rev().take(REASONING_TAIL).rev());
+                }
+                continue;
+            }
             if matches!(e.kind, Kind::Assistant | Kind::Reasoning) {
                 out.extend(md::render(e.text.trim_end(), style));
                 continue;
@@ -398,8 +440,13 @@ impl App<'_> {
             _ => dim,
         };
         spans.push(Span::styled(format!(" ctx {}/{} ({pct}%)", kilo(self.ctx_used), kilo(max)), ctx_style));
+        let think = match (self.shared.think.load(Relaxed), self.shared.think_budget.load(Relaxed)) {
+            (false, _) => "off".to_string(),
+            (true, 0) => "∞".to_string(),
+            (true, n) => kilo(n),
+        };
         spans.push(Span::styled(
-            format!(" · think {} · yolo {}", on_off(self.shared.think.load(Relaxed)), on_off(self.shared.yolo.load(Relaxed))),
+            format!(" · think {think} · yolo {}", on_off(self.shared.yolo.load(Relaxed))),
             dim,
         ));
         if let Some(r) = self.rate {
