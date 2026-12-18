@@ -129,6 +129,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                     }
                     break;
                 }
+                Ev::Todo(text) => text.lines().for_each(|l| out.line(DIM, &format!("  {l}"))),
             }
         }
     }

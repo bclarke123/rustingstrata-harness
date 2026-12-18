@@ -1,4 +1,4 @@
-//! The agent thread: keeps the conversation, streams replies from the server, runs tool calls
+﻿//! The agent thread: keeps the conversation, streams replies from the server, runs tool calls
 //! and reports everything to the frontend as `Ev` events. The frontend sends `ToAgent` messages.
 
 use crate::Res;
@@ -112,6 +112,8 @@ pub enum Ev {
     Usage { prompt: u64, generated: u64, secs: f64 },
     NeedApproval,
     TurnDone,
+    /// A TODO list update: "- [ ] fix the build\n- [x] write tests".
+    Todo(String),
 }
 
 pub fn decline_with(text: &str) -> String {
@@ -610,8 +612,7 @@ Today's date is {date}. The working directory is {cwd}.\n\n\
 Use the tools to look at and change files and to run commands. Shell commands run in Windows PowerShell 5.1, so \
 use PowerShell syntax. Relative paths are resolved against the working directory. Read a file before editing it. \
 The user approves commands and file changes; if they decline one, adjust instead of retrying it unchanged. When \
-the task is done, reply briefly with what you did and anything that did not work.\n\n\
-Each reply is limited to {reply} tokens and the whole conversation to {ctx}. A reply that hits either limit \
+the task is done, reply briefly with what you did and anything that did not work.\n\nWhen faced with a large or complex task, **always** break it down into smaller pieces first using the todo tools:\n1. Call `todo_add` to create a list of small, concrete steps.\n2. Work through them one at a time, marking each done with `todo_complete` when finished.\n3. Use `todo_list` to check your progress.\n4. Remove finished items with `todo_remove` when the task is fully done.\nThis keeps you organized, prevents you from losing your place, and makes large tasks manageable.\n\nEach reply is limited to {reply} tokens and the whole conversation to {ctx}. A reply that hits either limit \
 is cut off and its tool call is not run, so work in small steps: change existing files with several small \
 edit_file calls rather than rewriting them (several changes to one file can go in one call's edits array), and \
 keep each write_file short. When the conversation grows long, old tool results are removed and the conversation \

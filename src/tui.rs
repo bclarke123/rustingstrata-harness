@@ -175,6 +175,7 @@ impl App<'_> {
             }
             Ev::NeedApproval => self.state = State::Approval,
             Ev::TurnDone => self.state = State::Idle,
+            Ev::Todo(text) => self.push(Kind::Info, text),
         }
     }
 
