@@ -2,6 +2,7 @@
 
 use crate::Res;
 use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with};
+use crate::md;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Color, Style, Stylize};
@@ -363,6 +364,10 @@ impl App<'_> {
             };
             if i > 0 && matches!(e.kind, Kind::User | Kind::Assistant | Kind::Reasoning | Kind::Tool) {
                 out.push(Line::default());
+            }
+            if matches!(e.kind, Kind::Assistant | Kind::Reasoning) {
+                out.extend(md::render(e.text.trim_end(), style));
+                continue;
             }
             for (j, l) in e.text.trim_end().split('\n').enumerate() {
                 let prefix = if j == 0 { first } else { rest };

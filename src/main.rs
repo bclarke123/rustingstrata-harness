@@ -4,6 +4,7 @@
 //! the full-screen TUI (tui.rs) in a terminal, or a line-based mode (plain.rs) when input is piped.
 
 mod agent;
+mod md;
 mod plain;
 mod server;
 mod tools;
