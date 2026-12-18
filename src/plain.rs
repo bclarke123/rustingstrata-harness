@@ -2,10 +2,10 @@
 //!   "what is 2+2?`n/quit" | .\target\debug\harness.exe --plain
 
 use crate::Res;
-use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with};
+use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, ToAgentSender, decline_with};
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 struct Out {
     color: bool,
@@ -47,7 +47,7 @@ fn read_line() -> Option<String> {
     }
 }
 
-pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
+pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender, rx: &Receiver<Ev>) -> Res<()> {
     let mut out = Out { color: io::stdout().is_terminal(), mid_line: false };
     out.line("", &format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
     loop {
@@ -117,6 +117,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                     }
                     break;
                 }
+                Ev::Incoming(s) => out.line(DIM, &s),
             }
         }
     }

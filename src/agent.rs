@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,6 +67,9 @@ pub enum ToAgent {
     Answer(Option<String>),
 }
 
+/// Sender type for ToAgent messages (sync channel allows unbounded buffering).
+pub type ToAgentSender = std::sync::mpsc::SyncSender<ToAgent>;
+
 /// Agent → frontend.
 pub enum Ev {
     Reasoning(String),
@@ -81,14 +84,16 @@ pub enum Ev {
     Usage { prompt: u64, generated: u64, secs: f64 },
     NeedApproval,
     TurnDone,
+    /// A message received mid-turn, queued for the next model call.
+    Incoming(String),
 }
 
 pub fn decline_with(text: &str) -> String {
     format!("The user declined this action and said: {text}")
 }
 
-pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAgent>, Receiver<Ev>) {
-    let (to_agent, agent_rx) = channel();
+pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (ToAgentSender, Receiver<Ev>) {
+    let (to_agent, agent_rx) = sync_channel(16);
     let (ev_tx, ev_rx) = channel();
     thread::spawn(move || {
         let system = json!({"role": "system", "content": system_prompt(&cfg, &info)});
@@ -154,6 +159,19 @@ struct Reply {
 impl Agent {
     fn send(&self, ev: Ev) {
         let _ = self.tx.send(ev);
+    }
+
+    /// Try to collect any messages waiting on the channel.  Appends User messages to the
+    /// conversation so the next model call sees them, and emits `Ev::Incoming` so the UI
+    /// can show them.  Non-User messages (Reset, Compact, Answer) stay in the channel.
+    fn drain_pending(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            if let ToAgent::User(text) = msg {
+                self.send(Ev::Incoming(text.clone()));
+                self.messages.push(json!({"role": "user", "content": text}));
+            }
+            // Reset / Compact / Answer stay for the main loop or approve().
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -310,6 +328,8 @@ impl Agent {
                 }
                 return Ok(());
             }
+            // Pick up any messages the user sent while we were working.
+            self.drain_pending();
         }
         self.send(Ev::Warn(format!("stopped after {MAX_ROUNDS} tool rounds")));
         Ok(())
@@ -402,6 +422,9 @@ impl Ui for Agent {
         loop {
             match self.rx.recv() {
                 Ok(ToAgent::Answer(a)) => return a,
+                Ok(ToAgent::User(text)) => {
+                    self.send(Ev::Incoming(text));
+                }
                 Ok(_) => continue,
                 Err(_) => return Some(DECLINED.into()),
             }

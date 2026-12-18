@@ -1,7 +1,7 @@
 //! Full-screen terminal UI: a scrolling transcript, a status bar and an input line.
 
 use crate::Res;
-use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with};
+use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, ToAgentSender, decline_with};
 use crate::md;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position};
@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Transcript lines kept on screen (before wrapping); older ones scroll away.
@@ -50,7 +50,7 @@ enum State {
 struct App<'a> {
     info: &'a ServerInfo,
     shared: &'a Shared,
-    tx: &'a Sender<ToAgent>,
+    tx: &'a ToAgentSender,
     entries: Vec<Entry>,
     input: Vec<char>,
     cursor: usize,
@@ -66,7 +66,7 @@ struct App<'a> {
     quit: bool,
 }
 
-pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
+pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &ToAgentSender, rx: &Receiver<Ev>) -> Res<()> {
     let mut app = App {
         info,
         shared,
@@ -163,6 +163,7 @@ impl App<'_> {
             }
             Ev::NeedApproval => self.state = State::Approval,
             Ev::TurnDone => self.state = State::Idle,
+            Ev::Incoming(s) => self.push(Kind::Info, s),
         }
     }
 
@@ -265,7 +266,10 @@ impl App<'_> {
             return;
         }
         match self.state {
-            State::Busy => {}
+            State::Busy => {
+                let _ = self.tx.send(ToAgent::User(text));
+                self.clear_input();
+            }
             State::Approval => {
                 self.clear_input();
                 self.push(Kind::User, text.clone());
