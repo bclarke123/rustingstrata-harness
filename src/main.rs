@@ -25,7 +25,7 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
 
   --cwd DIR     folder to work in (default: the current folder)
   --url URL     server base URL (default: http://127.0.0.1:8080/v1)
-  --think [N]   turn the model's reasoning on, at most N tokens per reply (default 2048; 0 = no limit)
+  --think [N]   turn the model's reasoning on, at most N tokens per reply (default 2048; 0 = no limit; on by default)
   --yolo        run commands and file changes without asking
   --plain       line-based mode instead of the full-screen UI (automatic when input is piped)
   --no-serve    do not start RustingStrata if the server is not running
@@ -93,7 +93,7 @@ fn parse_args() -> Res<Opts> {
             shell: shell::Shell::PowerShell, // replaced below, once --shell is known
             api_key: std::env::var("HARNESS_API_KEY").ok().filter(|k| !k.is_empty()),
         },
-        think: false,
+        think: true,
         think_budget: agent::DEFAULT_THINK_BUDGET,
         preserve: true,
         yolo: false,
