@@ -111,9 +111,18 @@ pub fn specs() -> Value {
 
 pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
     let raw = if call.args.trim().is_empty() { "{}" } else { &call.args };
-    let args: Value = serde_json::from_str(raw).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
+    let mut args: Value = serde_json::from_str(raw).map_err(|e| format!("arguments are not valid JSON: {e}"))?;
+    if !args.is_object() {
+        return Err(format!("arguments must be a JSON object, not {raw}").into());
+    }
+    normalize_path(&mut args);
+    let sent: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    let sent = if sent.is_empty() { "none".to_string() } else { sent.join(", ") };
     let s = |k: &str| -> Res<String> {
-        Ok(args[k].as_str().ok_or_else(|| format!("missing string argument '{k}'"))?.to_string())
+        Ok(args[k]
+            .as_str()
+            .ok_or_else(|| format!("missing string argument '{k}' (the arguments you sent were: {sent})"))?
+            .to_string())
     };
     let path_arg = |k: &str| -> PathBuf { resolve(cwd, args[k].as_str().unwrap_or(".")) };
 
@@ -338,6 +347,22 @@ pub fn run(cwd: &Path, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
     }
 }
 
+/// Models trained on other agents' tools often name the path file_path or similar, or put it inside each item
+/// of edit_file's edits. Moves the first such value to `path`.
+fn normalize_path(args: &mut Value) {
+    if args.get("path").is_some() {
+        return;
+    }
+    let alias = ["file_path", "filepath", "file", "filename"].iter().find_map(|k| args.get(*k).cloned());
+    let from_edits = || {
+        let first = args["edits"].as_array()?.first()?;
+        first.get("path").or_else(|| first.get("file_path")).cloned()
+    };
+    if let Some(p) = alias.or_else(from_edits) {
+        args["path"] = p;
+    }
+}
+
 fn tree(dir: &Path, prefix: &str, depth: usize, hide: &[String], out: &mut String, count: &mut usize) -> Res<()> {
     if depth == 0 {
         return Ok(());
@@ -515,6 +540,41 @@ mod tests {
         let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         (result, after)
+    }
+
+    /// Runs edit_file on a fresh f.txt with `args` exactly as given (no path added).
+    fn raw_edit(name: &str, args: Value) -> (Res<String>, String) {
+        let dir = std::env::temp_dir().join(format!("harness-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "a b c").unwrap();
+        let call = ToolCall { id: "1".into(), name: "edit_file".into(), args: args.to_string() };
+        let result = run(&dir, &call, &Yes);
+        let after = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        (result, after)
+    }
+
+    #[test]
+    fn file_path_is_accepted_for_path() {
+        let (r, after) = raw_edit("alias", json!({"file_path": "f.txt", "old_string": "b", "new_string": "B"}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(after, "a B c");
+    }
+
+    #[test]
+    fn path_inside_edits_is_accepted() {
+        let edits = json!([{"path": "f.txt", "old_string": "a", "new_string": "x"}]);
+        let (r, after) = raw_edit("inner", json!({"edits": edits}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(after, "x b c");
+    }
+
+    #[test]
+    fn missing_path_names_what_was_sent() {
+        let (r, after) = raw_edit("nopath", json!({"target": "f.txt", "old_string": "a", "new_string": "x"}));
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("missing string argument 'path'") && err.contains("new_string, old_string, target"), "{err}");
+        assert_eq!(after, "a b c");
     }
 
     #[test]

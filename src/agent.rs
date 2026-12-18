@@ -369,6 +369,7 @@ impl Agent {
     fn run_turn(&mut self) -> Res<()> {
         let mut checked = false;
         let mut retries = 0;
+        let mut last_failure: Option<(String, String)> = None;
         for _ in 0..MAX_ROUNDS {
             self.compact(false)?;
             let start = Instant::now();
@@ -434,7 +435,28 @@ impl Agent {
                 } else if self.cancelled() {
                     "Not run: the user cancelled.".to_string()
                 } else {
-                    tools::run(&self.cfg.cwd, call, &*self).unwrap_or_else(|e| format!("error: {e}"))
+                    let outcome = tools::run(&self.cfg.cwd, call, &*self);
+                    log_call(call, &outcome);
+                    match outcome {
+                        Ok(s) => {
+                            last_failure = None;
+                            s
+                        }
+                        Err(e) => {
+                            self.send(Ev::Warn(format!("{} failed: {e}", call.name)));
+                            let mut msg = format!("error: {e}");
+                            // The exact same call failing again means the model is stuck in a loop.
+                            let this = (call.name.clone(), call.args.clone());
+                            if last_failure.as_ref() == Some(&this) {
+                                msg.push_str(
+                                    "\nThis is the same call, with the same arguments, that just failed. Do not \
+                                     send it again: read the file again, change the arguments, or try another way.",
+                                );
+                            }
+                            last_failure = Some(this);
+                            msg
+                        }
+                    }
                 };
                 let wrote = matches!(call.name.as_str(), "edit_file" | "write_file")
                     && (result.starts_with("edited ") || result.starts_with("wrote "));
@@ -611,6 +633,24 @@ your last tool result. You do not need to run it. If it fails, fixing it comes b
         s.push_str(&notes);
     }
     s
+}
+
+/// Appends each tool call's raw arguments and the start of its result to %TEMP%\harness-tools.log, to debug
+/// what the model actually sent.
+fn log_call(call: &ToolCall, outcome: &Res<String>) {
+    use std::io::Write;
+    let clip = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n { s.to_string() } else { format!("{}… ({} chars)", s.chars().take(n).collect::<String>(), s.chars().count()) }
+    };
+    let result = match outcome {
+        Ok(s) => clip(s, 300),
+        Err(e) => format!("ERROR {e}"),
+    };
+    let line = format!("{} {}\n  args: {}\n  => {}\n\n", today(), call.name, clip(&call.args, 4000), result);
+    let path = std::env::temp_dir().join("harness-tools.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 /// Today's UTC date as YYYY-MM-DD (days-from-civil inverse, no date crate needed).
