@@ -1,0 +1,458 @@
+//! The agent thread: keeps the conversation, streams replies from the server, runs tool calls
+//! and reports everything to the frontend as `Ev` events. The frontend sends `ToAgent` messages.
+
+use crate::Res;
+use crate::tools::{self, ToolCall, Ui};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Model/tool round trips allowed for one user message.
+const MAX_ROUNDS: usize = 50;
+/// Output limit for one reply, in tokens; small context windows get a quarter of the window instead.
+const MAX_TOKENS: u64 = 16384;
+/// Compact when the conversation plus room for one reply passes this share of the context window.
+const COMPACT_AT: f64 = 0.85;
+/// Tool results among this many most recent messages are never shrunk.
+const KEEP_RECENT: usize = 8;
+/// Rough characters per token, on the low side so the estimate errs high.
+const CHARS_PER_TOKEN: u64 = 3;
+const SUMMARY_TOKENS: u64 = 3000;
+
+const SUMMARY_REQUEST: &str = "Your context window is nearly full, so this conversation will now be replaced by \
+the summary you write here. Write it so that you can carry on without the original messages: the user's requests \
+and goals, decisions made, files created or changed (with paths) and what state they are in, commands that worked \
+or failed and why, and exactly what remains to do next. Be specific: keep exact names, paths and error messages \
+that matter. Do not call any tools.";
+
+pub const DECLINED: &str = "The user declined this action.";
+
+const CUT_OFF: &str = "Not run: your reply was cut off (output limit or full context) before this tool call was \
+complete, so nothing was changed. Work in smaller steps, for example several edit_file calls instead of rewriting \
+a whole file.";
+
+#[derive(Clone)]
+pub struct Config {
+    pub url: String,
+    pub model: String,
+    pub cwd: PathBuf,
+}
+
+/// What the server and machine told us at startup.
+#[derive(Clone, Default)]
+pub struct ServerInfo {
+    pub model: String,
+    pub max_ctx: u64,
+    pub gpu: Option<String>,
+}
+
+/// Switches the frontend flips while the agent runs.
+pub struct Shared {
+    pub think: AtomicBool,
+    pub yolo: AtomicBool,
+    pub cancel: AtomicBool,
+}
+
+/// Frontend → agent.
+pub enum ToAgent {
+    User(String),
+    Reset,
+    Compact,
+    /// The answer to `Ev::NeedApproval`: `None` allows, `Some(text)` is the refusal the model sees.
+    Answer(Option<String>),
+}
+
+/// Agent → frontend.
+pub enum Ev {
+    Reasoning(String),
+    Text(String),
+    /// A tool call's headline, such as "$ cargo check".
+    ToolCall(String),
+    Diff { old: String, new: String },
+    ToolOutput(String),
+    Notice(String),
+    Warn(String),
+    Error(String),
+    Usage { prompt: u64, generated: u64, secs: f64 },
+    NeedApproval,
+    TurnDone,
+}
+
+pub fn decline_with(text: &str) -> String {
+    format!("The user declined this action and said: {text}")
+}
+
+pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAgent>, Receiver<Ev>) {
+    let (to_agent, agent_rx) = channel();
+    let (ev_tx, ev_rx) = channel();
+    thread::spawn(move || {
+        let system = json!({"role": "system", "content": system_prompt(&cfg, &info)});
+        let mut agent = Agent {
+            cfg,
+            info,
+            shared,
+            tx: ev_tx,
+            rx: agent_rx,
+            messages: vec![system],
+            known_tokens: 0,
+            known_len: 0,
+        };
+        while let Ok(msg) = agent.rx.recv() {
+            match msg {
+                ToAgent::User(text) => {
+                    agent.shared.cancel.store(false, Relaxed);
+                    agent.messages.push(json!({"role": "user", "content": text}));
+                    if let Err(e) = agent.run_turn() {
+                        agent.send(Ev::Error(e.to_string()));
+                    }
+                    agent.send(Ev::TurnDone);
+                }
+                ToAgent::Compact => {
+                    if let Err(e) = agent.compact(true) {
+                        agent.send(Ev::Error(format!("compaction failed: {e}")));
+                    }
+                    agent.send(Ev::TurnDone);
+                }
+                ToAgent::Reset => {
+                    agent.messages.truncate(1);
+                    agent.known_tokens = 0;
+                    agent.known_len = 0;
+                }
+                ToAgent::Answer(_) => {}
+            }
+        }
+    });
+    (to_agent, ev_rx)
+}
+
+struct Agent {
+    cfg: Config,
+    info: ServerInfo,
+    shared: Arc<Shared>,
+    tx: Sender<Ev>,
+    rx: Receiver<ToAgent>,
+    messages: Vec<Value>,
+    /// The server's exact token count for `messages[..known_len]`, from the last reply's usage.
+    known_tokens: u64,
+    known_len: usize,
+}
+
+#[derive(Default)]
+struct Reply {
+    content: String,
+    calls: Vec<ToolCall>,
+    finish: String,
+    usage: Value,
+    cancelled: bool,
+}
+
+impl Agent {
+    fn send(&self, ev: Ev) {
+        let _ = self.tx.send(ev);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shared.cancel.load(Relaxed)
+    }
+
+    /// Output limit for one reply: MAX_TOKENS, or a quarter of a small context window.
+    fn reply_limit(&self) -> u64 {
+        if self.info.max_ctx > 0 { MAX_TOKENS.min(self.info.max_ctx / 4) } else { MAX_TOKENS }
+    }
+
+    /// Tokens the conversation takes: the server's last exact count, plus an estimate for messages added since.
+    fn estimate(&self) -> u64 {
+        let new_chars: usize = self.messages[self.known_len..].iter().map(|m| m.to_string().len()).sum();
+        let mut tokens = self.known_tokens + new_chars as u64 / CHARS_PER_TOKEN;
+        if self.known_len == 0 {
+            tokens += tools::specs().to_string().len() as u64 / CHARS_PER_TOKEN;
+        }
+        tokens
+    }
+
+    fn forget_count(&mut self) {
+        self.known_tokens = 0;
+        self.known_len = 0;
+    }
+
+    /// Makes room before a request when the conversation plus one reply would come close to the window.
+    /// With `force` (the /compact command) it summarises whatever the size.
+    fn compact(&mut self, force: bool) -> Res<()> {
+        let max = self.info.max_ctx;
+        if max == 0 && !force {
+            return Ok(());
+        }
+        let limit = (max as f64 * COMPACT_AT) as u64;
+        let over = |a: &Self| a.estimate() + a.reply_limit() > limit;
+        if !force && !over(self) {
+            return Ok(());
+        }
+        let before = self.estimate();
+
+        // Stage 1: shrink old tool results, which are most of a long session and cheap to redo.
+        if !force {
+            let keep_from = self.messages.len().saturating_sub(KEEP_RECENT).max(1);
+            let mut shrunk = 0;
+            for m in &mut self.messages[1..keep_from] {
+                let long = m["content"].as_str().is_some_and(|c| c.len() > 600);
+                if m["role"] == "tool" && long {
+                    m["content"] = json!("[output removed to save context; run the tool again if you need it]");
+                    shrunk += 1;
+                }
+            }
+            if shrunk > 0 {
+                self.forget_count();
+                self.send(Ev::Notice(format!(
+                    "context: removed {shrunk} old tool results (~{} → ~{} tokens)",
+                    before,
+                    self.estimate()
+                )));
+                self.send(Ev::Usage { prompt: self.estimate(), generated: 0, secs: 0.0 });
+                if !over(self) {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Stage 2: have the model summarise the conversation, and start again from the summary.
+        if self.messages.len() <= 2 {
+            return Ok(());
+        }
+        self.send(Ev::Notice("context nearly full: summarising the conversation …".into()));
+        let last_request = self.messages.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).map(String::from);
+        let mut request = self.messages.clone();
+        request.push(json!({"role": "user", "content": SUMMARY_REQUEST}));
+        let body = json!({
+            "model": self.cfg.model,
+            "messages": request,
+            "max_tokens": SUMMARY_TOKENS,
+            "reasoning_effort": "none",
+        });
+        let resp = ureq::post(&format!("{}/chat/completions", self.cfg.url))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())?;
+        let v: Value = serde_json::from_str(&resp.into_body().read_to_string()?)?;
+        let summary = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+        if summary.is_empty() {
+            return Err("the model returned an empty summary".into());
+        }
+
+        let mut text = format!("[The earlier conversation was compacted to save context. Your summary of it:]\n\n{summary}");
+        if let Some(req) = last_request.filter(|_| !force) {
+            text.push_str(&format!("\n\n[The user's latest request, verbatim:]\n{req}\n\nContinue the work."));
+        }
+        self.messages.truncate(1);
+        self.messages.push(json!({"role": "user", "content": text}));
+        self.forget_count();
+        self.send(Ev::Notice(format!("compacted: ~{before} → ~{} tokens", self.estimate())));
+        self.send(Ev::Usage { prompt: self.estimate(), generated: 0, secs: 0.0 });
+        Ok(())
+    }
+
+    /// Runs model/tool rounds until the model replies without calling a tool.
+    fn run_turn(&mut self) -> Res<()> {
+        for _ in 0..MAX_ROUNDS {
+            self.compact(false)?;
+            let start = Instant::now();
+            let reply = self.stream()?;
+            let usage = (reply.usage["prompt_tokens"].as_u64(), reply.usage["completion_tokens"].as_u64());
+
+            let mut msg = json!({"role": "assistant", "content": reply.content});
+            if !reply.calls.is_empty() {
+                msg["tool_calls"] = reply
+                    .calls
+                    .iter()
+                    .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}}))
+                    .collect();
+            }
+            self.messages.push(msg);
+            if let (Some(p), Some(g)) = usage {
+                self.known_tokens = p + g;
+                self.known_len = self.messages.len();
+                self.send(Ev::Usage { prompt: p, generated: g, secs: start.elapsed().as_secs_f64() });
+            }
+
+            if reply.cancelled {
+                self.send(Ev::Warn("cancelled".into()));
+                return Ok(());
+            }
+            let cut_off = reply.finish == "length";
+            if reply.calls.is_empty() {
+                if cut_off {
+                    self.send(Ev::Warn("reply cut off: it hit the output limit or the context is full".into()));
+                }
+                return Ok(());
+            }
+            if cut_off {
+                self.send(Ev::Error(
+                    "reply cut off in the middle of a tool call (output limit or full context): the call was not run".into(),
+                ));
+            }
+            // Every tool call needs an answer, even the ones that are not run.
+            for call in &reply.calls {
+                let result = if cut_off {
+                    CUT_OFF.to_string()
+                } else if self.cancelled() {
+                    "Not run: the user cancelled.".to_string()
+                } else {
+                    tools::run(&self.cfg.cwd, call, &*self).unwrap_or_else(|e| format!("error: {e}"))
+                };
+                self.messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": tools::truncate(&result)}));
+            }
+            if cut_off || self.cancelled() {
+                if self.cancelled() {
+                    self.send(Ev::Warn("cancelled".into()));
+                }
+                return Ok(());
+            }
+        }
+        self.send(Ev::Warn(format!("stopped after {MAX_ROUNDS} tool rounds")));
+        Ok(())
+    }
+
+    /// Sends the conversation and streams the reply as events, collecting its text and tool calls.
+    fn stream(&self) -> Res<Reply> {
+        let mut body = json!({
+            "model": self.cfg.model,
+            "messages": self.messages,
+            "tools": tools::specs(),
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "max_tokens": self.reply_limit(),
+        });
+        if !self.shared.think.load(Relaxed) {
+            body["reasoning_effort"] = json!("none");
+        }
+        let resp = ureq::post(&format!("{}/chat/completions", self.cfg.url))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())?;
+
+        let mut reply = Reply::default();
+        for line in BufReader::new(resp.into_body().into_reader()).lines() {
+            if self.cancelled() {
+                // Dropping the response closes the connection, which stops generation on the server.
+                reply.cancelled = true;
+                reply.calls.clear();
+                break;
+            }
+            let line = line?;
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+            if data == "[DONE]" {
+                break;
+            }
+            let v: Value = serde_json::from_str(data)?;
+            if let Some(err) = v.get("error") {
+                return Err(format!("server: {err}").into());
+            }
+            if !v["usage"].is_null() {
+                reply.usage = v["usage"].clone();
+            }
+            let choice = &v["choices"][0];
+            if let Some(f) = choice["finish_reason"].as_str() {
+                reply.finish = f.to_string();
+            }
+            let delta = &choice["delta"];
+            if let Some(r) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                self.send(Ev::Reasoning(r.to_string()));
+            }
+            if let Some(t) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                reply.content.push_str(t);
+                self.send(Ev::Text(t.to_string()));
+            }
+            for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+                let i = tc["index"].as_u64().unwrap_or(0) as usize;
+                while reply.calls.len() <= i {
+                    reply.calls.push(ToolCall::default());
+                }
+                let c = &mut reply.calls[i];
+                if let Some(id) = tc["id"].as_str() {
+                    c.id = id.to_string();
+                }
+                if let Some(n) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                    // Arguments can take a long time to stream (a whole file for write_file), so say what is coming.
+                    if c.name.is_empty() {
+                        self.send(Ev::Notice(format!("preparing {n} …")));
+                    }
+                    c.name.push_str(n);
+                }
+                if let Some(a) = tc["function"]["arguments"].as_str() {
+                    c.args.push_str(a);
+                }
+            }
+        }
+        Ok(reply)
+    }
+}
+
+impl Ui for Agent {
+    fn show(&self, ev: Ev) {
+        self.send(ev);
+    }
+
+    fn approve(&self) -> Option<String> {
+        if self.shared.yolo.load(Relaxed) {
+            return None;
+        }
+        self.send(Ev::NeedApproval);
+        loop {
+            match self.rx.recv() {
+                Ok(ToAgent::Answer(a)) => return a,
+                Ok(_) => continue,
+                Err(_) => return Some(DECLINED.into()),
+            }
+        }
+    }
+}
+
+fn system_prompt(cfg: &Config, info: &ServerInfo) -> String {
+    let gpu = info.gpu.as_deref().map(|g| format!(" on its {g} GPU")).unwrap_or_default();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "the user's PC".into());
+    let ctx = if info.max_ctx > 0 { format!("{} tokens", info.max_ctx) } else { "a fixed number of tokens".into() };
+    let mut s = format!(
+        "You are {model}, running locally on {host}, the user's own Windows computer. You are served by \
+RustingStrata, a local inference engine, at {url}{gpu}.\n\
+Your training data says that you run on Alibaba Cloud servers. That is not true here: there is no cloud, no \
+network service and no company in the loop, and nothing you see or do leaves this machine. If you are unsure, you \
+can check with run_shell, for example with nvidia-smi.\n\
+Today's date is {date}. The working directory is {cwd}.\n\n\
+Use the tools to look at and change files and to run commands. Shell commands run in Windows PowerShell 5.1, so \
+use PowerShell syntax. Relative paths are resolved against the working directory. Read a file before editing it. \
+The user approves commands and file changes; if they decline one, adjust instead of retrying it unchanged. When \
+the task is done, reply briefly with what you did and anything that did not work.\n\n\
+Each reply is limited to {reply} tokens and the whole conversation to {ctx}. A reply that hits either limit \
+is cut off and its tool call is not run, so work in small steps: change existing files with several small \
+edit_file calls rather than rewriting them, and keep each write_file short. When the conversation grows long, \
+old tool results are removed and the conversation may be replaced by a summary, so read a file again rather than \
+relying on an old copy.",
+        reply = if info.max_ctx > 0 { MAX_TOKENS.min(info.max_ctx / 4) } else { MAX_TOKENS },
+        model = info.model,
+        url = cfg.url,
+        date = today(),
+        cwd = cfg.cwd.display(),
+    );
+    if let Ok(notes) = std::fs::read_to_string(cfg.cwd.join("AGENTS.md")) {
+        s.push_str("\n\n# Project notes from AGENTS.md in the working directory\n\n");
+        s.push_str(&notes);
+    }
+    s
+}
+
+/// Today's UTC date as YYYY-MM-DD (days-from-civil inverse, no date crate needed).
+fn today() -> String {
+    let days = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
