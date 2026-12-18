@@ -43,7 +43,8 @@ pub fn specs(shell: &Shell) -> Value {
             },
             "required": ["old_string", "new_string"]
         },
-        "description": "Several edits to this file, applied in order. Use instead of old_string and new_string."
+        "description": "Several edits to the file named by path, applied in order. Use instead of old_string and \
+                        new_string; path is still required, beside edits."
     });
     let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
         json!({"type": "function", "function": {
@@ -218,7 +219,12 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             Ok(format!("wrote {}", rel_path(cwd, &path)))
         }
         "edit_file" => {
-            let path = resolve(cwd, &s("path")?);
+            // Models often leave path out when they send an edits array. If exactly one file holds the
+            // first old_string, that is the file they meant.
+            let (path, guessed) = match args["path"].as_str() {
+                Some(p) => (resolve(cwd, p), false),
+                None => (resolve(cwd, &guess_edit_path(cwd, &args)?), true),
+            };
             // A plain old_string/new_string call is a batch of one.
             let items = match args["edits"].as_array() {
                 Some(a) => a.clone(),
@@ -247,6 +253,12 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             let mut text = raw.replace("\r\n", "\n");
             let mut total = 0;
             let mut notes = Vec::new();
+            if guessed {
+                notes.push(format!(
+                    "path was missing, so this edited {}, the only file that contains old_string. Always send path.",
+                    rel_path(cwd, &path)
+                ));
+            }
             for (i, (old, new, all)) in edits.iter().enumerate() {
                 let a = edit::apply(&text, &old.replace("\r\n", "\n"), &new.replace("\r\n", "\n"), *all)
                     .map_err(|e| format!("{}{e}", at(i)))?;
@@ -415,6 +427,33 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
 
 /// Models trained on other agents' tools often name the path file_path or similar, or put it inside each item
 /// of edit_file's edits. Moves the first such value to `path`.
+const MISSING_PATH: &str = "edit_file needs path, the file to change. It goes beside edits, not inside them: \
+     {\"path\": \"src/main.rs\", \"edits\": [...]}. Send the same call again with path added.";
+
+/// For edit_file without path: the one file under cwd that contains the first old_string.
+fn guess_edit_path(cwd: &Path, args: &Value) -> Result<String, String> {
+    let first = args["edits"].as_array().and_then(|a| a.first()).unwrap_or(args);
+    let old = first["old_string"].as_str().map(|s| s.replace("\r\n", "\n")).filter(|s| !s.trim().is_empty());
+    let Some(old) = old else { return Err(MISSING_PATH.into()) };
+    let mut found = Vec::new();
+    let files = walkdir::WalkDir::new(cwd)
+        .into_iter()
+        .filter_entry(|e| !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() < 2_000_000));
+    for e in files {
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        if text.replace("\r\n", "\n").contains(&old) {
+            found.push(e.path().strip_prefix(cwd).unwrap_or(e.path()).to_string_lossy().replace('\\', "/"));
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!("{MISSING_PATH} (No file here contains the first old_string as written.)")),
+        _ => Err(format!("{MISSING_PATH} (These files all contain the first old_string: {}.)", found.join(", "))),
+    }
+}
+
 fn normalize_path(args: &mut Value) {
     if args.get("path").is_some() {
         return;
@@ -600,10 +639,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_path_names_what_was_sent() {
-        let (r, after) = raw_edit("nopath", json!({"target": "f.txt", "old_string": "a", "new_string": "x"}));
+    fn missing_path_is_found_from_old_string() {
+        let (r, after) = raw_edit("guess", json!({"edits": [{"old_string": "b", "new_string": "B"}]}));
+        let msg = r.unwrap();
+        assert!(msg.contains("path was missing, so this edited f.txt"), "{msg}");
+        assert_eq!(after, "a B c");
+    }
+
+    #[test]
+    fn missing_path_without_a_match_explains() {
+        let (r, after) = raw_edit("nopath", json!({"edits": [{"old_string": "zzz", "new_string": "x"}]}));
         let err = r.unwrap_err().to_string();
-        assert!(err.contains("missing string argument 'path'") && err.contains("new_string, old_string, target"), "{err}");
+        assert!(err.contains("It goes beside edits") && err.contains("No file here contains"), "{err}");
         assert_eq!(after, "a b c");
     }
 

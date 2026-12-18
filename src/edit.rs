@@ -104,32 +104,57 @@ fn by_lines(text: &str, old: &str, new: &str) -> Result<Option<String>, String> 
     Ok(Some(out.join("\n")))
 }
 
-/// Points at where old_string probably was, so the next try can copy the real text.
+/// Points at where old_string probably was, and at the first line that differs, so the next try can
+/// copy the real text.
 fn closest(text: &str, old: &str) -> String {
-    let wanted: Vec<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let Some(&probe) = wanted.first() else { return String::new() };
-    let file: Vec<&str> = text.lines().collect();
+    let wanted: Vec<&str> = old.trim_matches('\n').split('\n').collect();
+    let file: Vec<&str> = text.split('\n').collect();
+    // Lines such as "}" or "" are everywhere, so only longer lines say where old_string belongs.
+    let telling = |l: &str| l.trim().len() >= 4;
 
-    // The spot where most of old_string's lines appear in order; failing that, where its first line starts.
-    let score = |i: usize| wanted.iter().zip(&file[i..]).filter(|(w, f)| **w == f.trim()).count();
-    let best = (0..file.len()).max_by_key(|&i| (score(i), std::cmp::Reverse(i)));
-    let at = match best.filter(|&i| score(i) > 0) {
-        Some(i) => i,
-        None => {
-            let head: String = probe.chars().take(20).collect();
-            match file.iter().position(|l| l.contains(&head)) {
-                Some(i) => i,
-                None => return " No line of it appears in the file; read the file again before editing.".into(),
+    // Each telling line of old_string that the file has votes for where old_string would start. Votes
+    // within a few lines of each other add up, so a line added or missing in old_string doesn't split them.
+    let mut votes = vec![0usize; file.len() + wanted.len()];
+    for (j, w) in wanted.iter().enumerate().filter(|(_, w)| telling(w)) {
+        for (p, f) in file.iter().enumerate() {
+            if f.trim() == w.trim() {
+                votes[(p + wanted.len()).saturating_sub(j)] += 1;
             }
         }
+    }
+    let near = |i: usize| votes[i.saturating_sub(3)..(i + 4).min(votes.len())].iter().sum::<usize>();
+    let best = (0..votes.len()).filter(|&i| votes[i] > 0).max_by_key(|&i| (near(i), std::cmp::Reverse(i)));
+    let Some(best) = best else {
+        return " No line of it appears in the file: it has changed, or this is the wrong file. Read it again \
+                before editing."
+            .into();
     };
+    let at = best.saturating_sub(wanted.len()).min(file.len().saturating_sub(1));
+    let matched = wanted.iter().enumerate().filter(|(j, w)| telling(w) && file.get(at + j).is_some_and(|f| f.trim() == w.trim())).count();
+    let total = wanted.iter().filter(|w| telling(w)).count();
+
+    let mut out = String::new();
+    if matched * 2 < total {
+        out.push_str(&format!(
+            " Only {matched} of its {total} lines match the file in place: the file has probably changed since you \
+             read it. Read that part again before editing."
+        ));
+    }
     let start = at.saturating_sub(2);
-    let end = (at + wanted.len() + 2).min(file.len());
+    let end = (at + wanted.len() + 2).min(file.len()).min(start + 40);
     let shown: Vec<String> = (start..end).map(|n| format!("{}\t{}", n + 1, file[n])).collect();
-    format!(
-        " The nearest lines in the file are:\n{}\nCopy old_string exactly from the file, including spaces.",
-        shown.join("\n")
-    )
+    out.push_str(&format!(" The nearest lines in the file are:\n{}", shown.join("\n")));
+    // The first line that differs even ignoring indentation (indentation alone is matched by by_lines).
+    let differs = wanted.iter().enumerate().find(|(j, w)| file.get(at + j).is_none_or(|f| f.trim() != w.trim()));
+    if let Some((j, w)) = differs {
+        let theirs = file.get(at + j).map_or("(end of file)".to_string(), |f| format!("{}\t{f}", at + j + 1));
+        out.push_str(&format!(
+            "\nThe first difference is line {} of old_string.\n  you sent: {w}\n  the file: {theirs}",
+            j + 1
+        ));
+    }
+    out.push_str("\nCopy old_string exactly from the lines above.");
+    out
 }
 
 #[cfg(test)]
@@ -189,6 +214,34 @@ mod tests {
         let file = "fn main() {\n    let total = 1;\n    println!(\"{total}\");\n}\n";
         let err = apply(file, "let total = 1;\nprintln!(\"{totl}\");", "x", false).unwrap_err();
         assert!(err.contains("2\t    let total = 1;"), "{err}");
+    }
+
+    #[test]
+    fn not_found_names_the_first_difference() {
+        let file = "fn a() {\n    one();\n}\n\nfn b() {\n    let total = 1;\n    let count = 2;\n    report(total);\n}\n";
+        let err = apply(file, "fn b() {\n    let total = 1;\n    let cnt = 2;\n    report(total);\n}", "x", false).unwrap_err();
+        assert!(err.contains("5\tfn b() {"), "{err}");
+        assert!(err.contains("line 3 of old_string") && err.contains("you sent:     let cnt = 2;"), "{err}");
+        assert!(err.contains("the file: 7\t    let count = 2;"), "{err}");
+        assert!(!err.contains("Only"), "{err}");
+    }
+
+    #[test]
+    fn closing_braces_dont_pull_it_elsewhere() {
+        // old_string has an extra line near its start; the rest still points at fn b, not at the last "}".
+        let mut file = String::from("fn b() {\n    let total = 1;\n    report(total);\n    finish(total);\n}\n");
+        file.push_str(&"}\n}\n}\n".repeat(20));
+        let err = apply(&file, "fn b() {\n    // new comment\n    let total = 1;\n    report(total);\n    finish(total);\n}", "x", false)
+            .unwrap_err();
+        assert!(err.contains("1\tfn b() {"), "{err}");
+        assert!(err.contains("line 2 of old_string"), "{err}");
+    }
+
+    #[test]
+    fn a_stale_old_string_says_to_read_again() {
+        let file = "fn a() {\n    first_thing();\n}\n";
+        let err = apply(file, "fn a() {\n    other_thing();\n    third_thing();\n    fourth_thing();\n}", "x", false).unwrap_err();
+        assert!(err.contains("Only 1 of its 4 lines"), "{err}");
     }
 
     #[test]
