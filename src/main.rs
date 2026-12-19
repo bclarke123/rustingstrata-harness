@@ -5,7 +5,9 @@
 
 mod agent;
 mod edit;
+mod html;
 mod md;
+mod offline;
 mod plain;
 mod server;
 mod shell;

@@ -52,7 +52,7 @@ pub fn specs(shell: &Shell) -> Value {
             "parameters": {"type": "object", "properties": props, "required": required}
         }})
     };
-    json!([
+    let mut tools = vec![
         f("run_shell",
           shell.tool_description(),
           json!({"command": {"type": "string"},
@@ -122,12 +122,14 @@ pub fn specs(shell: &Shell) -> Value {
                  "message": {"type": "string", "description": "The message to send (required for send)."}}),
           &[]),
         f("web_fetch",
-          "Fetch a URL and return its text content. Strips HTML tags for readability. Use for reading \
+          "Fetch a URL and return its text content, with HTML turned into plain text. Use for reading \
            documentation, articles, or any web page.",
           json!({"url": {"type": "string", "description": "The URL to fetch."},
                  "max_length": {"type": "integer", "description": "Maximum characters to return. Default 30000."}}),
           &["url"]),
-    ])
+    ];
+    tools.extend(crate::offline::specs());
+    Value::Array(tools)
 }
 
 /// A tool call's arguments as a JSON object. Unreadable arguments usually mean the call itself was malformed,
@@ -153,6 +155,9 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
     let mut args = parse_args(&call.args)?;
     normalize_path(&mut args);
     unwrap_json_strings(&mut args)?;
+    if let Some(result) = crate::offline::run(&call.name, &args, ui) {
+        return result;
+    }
     let sent: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
     let sent = if sent.is_empty() { "none".to_string() } else { sent.join(", ") };
     let s = |k: &str| -> Res<String> {
@@ -443,7 +448,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             if status.as_u16() < 200 || status.as_u16() >= 300 {
                 return Err(format!("{url} returned status {status}").into());
             }
-            let text = strip_html(&body);
+            let text = crate::html::to_text(&body);
             let result = if text.len() > max_len {
                 let tail = text.char_indices().nth(max_len).map(|(i, _)| i).unwrap_or(text.len());
                 format!("{}\n\n… [truncated, {} more characters]", &text[..tail], text.len() - tail)
@@ -618,43 +623,6 @@ pub fn truncate(s: &str) -> String {
     let head = floor(MAX_RESULT / 2);
     let tail = floor(s.len() - MAX_RESULT / 2);
     format!("{}\n\n... [{} bytes cut] ...\n\n{}", &s[..head], tail - head, &s[tail..])
-}
-
-/// Strip HTML tags from `html`, collapsing whitespace for readability.
-fn strip_html(html: &str) -> String {
-    let mut result = String::with_capacity(html.len());
-    let mut chars = html.chars().peekable();
-    let mut in_tag = false;
-    let mut prev_newline = false;
-    while let Some(c) = chars.next() {
-        if !in_tag && c == '<' {
-            // Start of a tag: skip until '>', then exit tag mode
-            while let Some(&nc) = chars.peek() {
-                chars.next();
-                if nc == '>' {
-                    in_tag = false;
-                    break;
-                }
-            }
-        } else if in_tag && c == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            match c {
-                ' ' | '\t' | '\n' => {
-                    if !prev_newline {
-                        result.push(' ');
-                        prev_newline = false;
-                    }
-                }
-                _ => {
-                    result.push(c);
-                    prev_newline = c == '\n';
-                }
-            }
-        }
-        // else: inside a tag, skip everything
-    }
-    result.trim().to_string()
 }
 
 #[cfg(test)]
@@ -847,14 +815,5 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(after, "a B c");
-    }
-
-    #[test]
-    fn strip_html_removes_tags_and_collapses_whitespace() {
-        assert_eq!(strip_html("<p>Hello <b>world</b></p>"), "Hello world");
-        assert_eq!(strip_html("<div>\n  <p>line one</p>\n  <p>line two</p>\n</div>"), "line one   line two");
-        assert_eq!(strip_html("<!-- comment -->text"), "text");
-        assert_eq!(strip_html("<a href=\"url\">link</a>"), "link");
-        assert_eq!(strip_html("no tags here"), "no tags here");
     }
 }

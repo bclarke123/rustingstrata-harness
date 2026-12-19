@@ -50,6 +50,9 @@ fn read_line() -> Option<String> {
 pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
     let mut out = Out { color: io::stdout().is_terminal(), mid_line: false };
     out.line("", &format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
+    if let Some(offline) = crate::offline::summary() {
+        out.line("", &offline);
+    }
     loop {
         print!("\n> ");
         io::stdout().flush().ok();

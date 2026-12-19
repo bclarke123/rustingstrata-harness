@@ -17,6 +17,9 @@ own harness.
 - `src/tui.rs`: the ratatui full-screen interface.
 - `src/plain.rs`: line-based mode, used when stdin or stdout is not a terminal, or with `--plain`.
 - `src/server.rs`: health checks, and starting RustingStrata when nothing answers.
+- `src/offline.rs`: the wiki, places and route tools, for offline data servers (kiwix-serve, Photon, GraphHopper);
+  each is offered only when its server answers at startup.
+- `src/html.rs`: HTML to readable text, for web_fetch and wiki.
 
 To add a tool: add its definition in `specs()` and a match arm in `run()`, both in `tools.rs`.
 To show something new in the UI: add an `Ev` variant in `agent.rs`, then handle it in both `tui.rs` and `plain.rs`.

@@ -145,6 +145,9 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         quit: false,
     };
     app.push(Kind::Info, format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
+    if let Some(offline) = crate::offline::summary() {
+        app.push(Kind::Info, offline);
+    }
     app.push(Kind::Info, HELP.into());
 
     // init() enters the alternate screen and raw mode, and restores the terminal on panic.

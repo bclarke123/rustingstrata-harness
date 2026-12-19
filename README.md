@@ -51,18 +51,32 @@ If RustingStrata isn't already running, harness starts it automatically. With `-
 
 ## Tools
 
-The agent has eight tools it can call:
+The agent's tools:
 
 | Tool | Description |
 |---|---|
 | `read_file` | Read a text file with optional offset and line limit |
 | `write_file` | Create or overwrite a file (parent directories created automatically) |
 | `edit_file` | Replace text in a file. Supports batched edits in one call. Forgiving: handles escaped quotes, curly quotes, and indentation differences |
-| `run_shell` | Run a PowerShell 5.1 command (with timeout, user approval, and helpful error hints) |
+| `run_shell` | Run a command in Git Bash, or PowerShell when there is no Bash (with timeout, user approval, and helpful error hints) |
 | `list_dir` | List a folder's entries with sizes |
 | `find_files` | Glob-based file search (skips `.git`, `target`, `node_modules`) |
 | `grep` | Plain-text search across files with glob filtering |
 | `tree` | Show a folder tree with file sizes |
+| `todo` | Keep a short step-by-step plan for a long task |
+| `subagent` | Hand a task to a helper agent |
+| `web_fetch` | Fetch a web page as text |
+
+### Offline data
+
+Three more tools are offered when their server answers at startup (the banner lists them). Start the servers with
+`D:\offline-data\start-offline.ps1`, stop them with `-Stop`.
+
+| Tool | Server | Description |
+|---|---|---|
+| `wiki` | kiwix-serve, `HARNESS_KIWIX` (default `http://127.0.0.1:8090`) | Search and read an offline Wikipedia |
+| `places` | Photon, `HARNESS_PHOTON` (default `http://127.0.0.1:2322`) | Places and addresses from OpenStreetMap; nearby search; the address at a point |
+| `route` | GraphHopper, `HARNESS_GRAPHHOPPER` (default `http://127.0.0.1:8989`) | Directions by car, on foot or by bike |
 
 ## Conversation management
 
