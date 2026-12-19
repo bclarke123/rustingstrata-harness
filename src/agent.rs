@@ -1115,7 +1115,20 @@ your last tool result. You do not need to run it. If it fails, fixing it comes b
         s.push_str("\n\n# Project notes from AGENTS.md in the working directory\n\n");
         s.push_str(&notes);
     }
+    if let Some(global) = global_memory() {
+        s.push_str("\n\n# Global memory (~/.harness/memory.md)\n\n");
+        s.push_str(&global);
+    }
     s
+}
+
+/// Read the global memory file from ~/.harness/memory.md.
+fn global_memory() -> Option<String> {
+    let home = std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("USERPROFILE").ok().map(PathBuf::from))?;
+    std::fs::read_to_string(home.join(".harness").join("memory.md")).ok()
 }
 
 /// Appends each tool call's raw arguments and the start of its result to %TEMP%\harness-tools.log, to debug
