@@ -532,7 +532,7 @@ impl App<'_> {
 
     fn draw_input(&self, f: &mut Frame, area: ratatui::layout::Rect) {
         let (title, color) = match self.state {
-            State::Idle => (" message · Enter sends · Shift+Enter new line · /help ", Color::DarkGray),
+            State::Idle => (" message ", Color::DarkGray),
             State::Busy => (" working · Esc cancels ", Color::DarkGray),
             State::Approval => (" allow?  y yes · a always · n no · or type what to do instead and press Enter ", Color::Yellow),
         };
