@@ -3,13 +3,16 @@
 use crate::Res;
 use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};
 use crate::md;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
 };
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use std::io::{self, Write};
 use std::sync::atomic::Ordering::Relaxed;
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 const MAX_LINES: usize = 5000;
 /// Lines moved per notch of the mouse wheel.
 const SCROLL_LINES: usize = 3;
+/// How long a status bar message such as "copied" stays.
+const FLASH_FOR: Duration = Duration::from_secs(2);
 /// The input box grows with its text up to this many rows, then scrolls.
 const INPUT_MAX_ROWS: usize = 8;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -82,7 +87,35 @@ struct App<'a> {
     plan: Option<(usize, usize)>,
     /// The tool the model is writing a call to, shown by the spinner until the call runs.
     preparing: Option<String>,
+    /// The transcript's area and its first visible row, from the last draw, to map the mouse to text.
+    main: Rect,
+    top: usize,
+    sel: Option<Selection>,
+    /// Set when a selection is finished: the next draw copies it.
+    copy: bool,
+    /// A short message in the status bar, such as "copied", and when it was set.
+    flash: Option<(String, Instant)>,
     quit: bool,
+}
+
+/// Text selected with the mouse, as (row, column) in the wrapped transcript, counting rows from its top, so it
+/// stays on the same text while the view scrolls.
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    anchor: (usize, u16),
+    head: (usize, u16),
+    dragged: bool,
+}
+
+impl Selection {
+    fn span(&self) -> ((usize, u16), (usize, u16)) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+
+    fn contains(&self, row: usize, col: u16) -> bool {
+        let (a, b) = self.span();
+        a <= (row, col) && (row, col) <= b
+    }
 }
 
 pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent>, rx: &Receiver<Ev>) -> Res<()> {
@@ -104,6 +137,11 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         rate: None,
         plan: None,
         preparing: None,
+        main: Rect::default(),
+        top: 0,
+        sel: None,
+        copy: false,
+        flash: None,
         quit: false,
     };
     app.push(Kind::Info, format!("harness · {} · cwd {}", info.model, cfg.cwd.display()));
@@ -111,14 +149,10 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
 
     // init() enters the alternate screen and raw mode, and restores the terminal on panic.
     let mut terminal = ratatui::init();
-    // Enable only button/drag tracking (modes 1000+1002) so mouse moves are not captured
-    // and the terminal can still use them for text selection.  Mode 1003 (all events)
-    // is deliberately omitted.
-    let _ = io::stdout().lock().write_all(b"\x1b[?1000h\x1b[?1002h");
-    let _ = io::stdout().lock().flush();
+    // The harness takes the mouse, for the scroll wheel, so it also does text selection itself (see on_mouse).
+    execute!(io::stdout(), EnableMouseCapture)?;
     let result = app.event_loop(&mut terminal, rx);
-    let _ = io::stdout().lock().write_all(b"\x1b[?1002l\x1b[?1000l");
-    let _ = io::stdout().lock().flush();
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -138,21 +172,34 @@ impl App<'_> {
                     Err(TryRecvError::Disconnected) => return Err("the agent thread stopped".into()),
                 }
             }
+            if self.flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH_FOR) {
+                self.flash = None;
+                dirty = true;
+            }
             // Redraw on change, and every 100 ms while busy to move the spinner.
             if dirty || (self.state != State::Idle && last_draw.elapsed() > Duration::from_millis(100)) {
-                terminal.draw(|f| self.draw(f))?;
+                let mut copied = None;
+                terminal.draw(|f| copied = self.draw(f))?;
                 dirty = false;
                 last_draw = Instant::now();
+                if let Some(text) = copied.filter(|t| !t.is_empty()) {
+                    let chars = text.chars().count();
+                    self.flash = Some(match copy_to_clipboard(&text) {
+                        Ok(()) => (format!("copied {chars} characters"), Instant::now()),
+                        Err(e) => (format!("copy failed: {e}"), Instant::now()),
+                    });
+                    dirty = true;
+                }
             }
             if event::poll(Duration::from_millis(30))? {
                 match event::read()? {
                     Event::Key(k) => self.on_key(k),
-                    Event::Mouse(m) => match m.kind {
-                        MouseEventKind::ScrollUp => self.scroll_back += SCROLL_LINES,
-                        MouseEventKind::ScrollDown => self.scroll_back = self.scroll_back.saturating_sub(SCROLL_LINES),
-                        // Mouse moves and clicks change nothing, so they don't need a redraw.
-                        _ => continue,
-                    },
+                    Event::Mouse(m) => {
+                        // Mouse moves without a button change nothing, so they don't need a redraw.
+                        if !self.on_mouse(m) {
+                            continue;
+                        }
+                    }
                     _ => {}
                 }
                 dirty = true;
@@ -221,12 +268,57 @@ impl App<'_> {
 
     // ------------------------------------------------------------ keys
 
+    /// Wheel scrolling, and selecting transcript text by dragging: it is copied when the button is released.
+    /// Returns false when nothing changed.
+    fn on_mouse(&mut self, m: MouseEvent) -> bool {
+        let main = self.main;
+        if main.width == 0 || main.height == 0 {
+            return false;
+        }
+        // The text position under the mouse, held inside the transcript.
+        let at = |top: usize| {
+            let y = m.row.clamp(main.top(), main.bottom() - 1) - main.top();
+            (top + y as usize, m.column.clamp(main.left(), main.right() - 1) - main.left())
+        };
+        match m.kind {
+            MouseEventKind::ScrollUp => self.scroll_back += SCROLL_LINES,
+            MouseEventKind::ScrollDown => self.scroll_back = self.scroll_back.saturating_sub(SCROLL_LINES),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let inside = main.contains(Position::new(m.column, m.row));
+                self.sel = inside.then(|| Selection { anchor: at(self.top), head: at(self.top), dragged: false });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(sel) = self.sel.as_mut() else { return false };
+                sel.head = at(self.top);
+                sel.dragged = true;
+                // Dragging onto the first or last row scrolls, to select more than fits.
+                if m.row <= main.top() {
+                    self.scroll_back += 1;
+                } else if m.row >= main.bottom() - 1 {
+                    self.scroll_back = self.scroll_back.saturating_sub(1);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => match self.sel {
+                Some(sel) if sel.dragged => self.copy = true,
+                // A click without a drag only clears the selection.
+                _ => self.sel = None,
+            },
+            _ => return false,
+        }
+        true
+    }
+
     fn on_key(&mut self, k: KeyEvent) {
         // Windows reports key releases too.
         if k.kind != KeyEventKind::Press {
             return;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // A key press clears the selection. Ctrl+C then only does that: the text was copied already, and quitting
+        // or cancelling is likely not what was meant.
+        if self.sel.take().is_some() && ctrl && k.code == KeyCode::Char('c') {
+            return;
+        }
         match k.code {
             KeyCode::Char('c') if ctrl => {
                 if self.state == State::Idle { self.quit = true } else { self.cancel() }
@@ -414,7 +506,8 @@ impl App<'_> {
 
     // ------------------------------------------------------------ drawing
 
-    fn draw(&mut self, f: &mut Frame) {
+    /// Draws the screen. Returns the selected text when a selection was just finished, to copy.
+    fn draw(&mut self, f: &mut Frame) -> Option<String> {
         let [status, main, input] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(input_rows(&self.input, f.area().width) + 2)])
                 .areas(f.area());
@@ -426,10 +519,23 @@ impl App<'_> {
         self.scroll_back = self.scroll_back.min(max);
         self.page = height.saturating_sub(2).max(1);
         let top = (max - self.scroll_back).min(u16::MAX as usize) as u16;
+        (self.main, self.top) = (main, top as usize);
+        let copied = std::mem::take(&mut self.copy).then(|| self.sel.map(|s| selected_text(para.clone(), main.width, &s))).flatten();
         f.render_widget(para.scroll((top, 0)), main);
+        if let Some(sel) = self.sel {
+            let buf = f.buffer_mut();
+            for y in main.top()..main.bottom() {
+                for x in main.left()..main.right() {
+                    if sel.contains(self.top + (y - main.top()) as usize, x - main.left()) {
+                        buf[(x, y)].set_style(Style::new().reversed());
+                    }
+                }
+            }
+        }
 
         f.render_widget(self.status_line(), status);
         self.draw_input(f, input);
+        copied
     }
 
     fn transcript(&self) -> Vec<Line<'static>> {
@@ -490,6 +596,9 @@ impl App<'_> {
         let dim = Style::new().fg(Color::DarkGray);
         let on_off = |b: bool| if b { "on" } else { "off" };
         let mut spans = vec![Span::styled(format!(" {} ", self.info.model), Style::new().fg(Color::Black).bg(Color::Cyan))];
+        if let Some((text, _)) = &self.flash {
+            spans.push(Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(Color::Green)));
+        }
 
         let max = self.info.max_ctx;
         let pct = if max > 0 { self.ctx_used * 100 / max } else { 0 };
@@ -550,6 +659,107 @@ impl App<'_> {
     }
 }
 
+/// The text of a selection: the transcript is drawn again, off screen, from the selection's first row, so rows
+/// scrolled out of view are copied too. Each screen row becomes a line, without trailing spaces.
+fn selected_text(para: Paragraph, width: u16, sel: &Selection) -> String {
+    let ((r0, c0), (r1, c1)) = sel.span();
+    let rows = (r1 - r0 + 1).min(u16::MAX as usize) as u16;
+    let area = Rect::new(0, 0, width, rows);
+    let mut buf = Buffer::empty(area);
+    para.scroll((r0.min(u16::MAX as usize) as u16, 0)).render(area, &mut buf);
+    let mut lines = Vec::new();
+    for y in 0..rows {
+        let row = r0 + y as usize;
+        let from = if row == r0 { c0 } else { 0 };
+        let to = if row == r1 { c1 } else { width.saturating_sub(1) };
+        let line: String = (from..=to.min(width.saturating_sub(1))).map(|x| buf[(x, y)].symbol()).collect();
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+/// Puts text on the system clipboard: the clipboard API on Windows, pbcopy on macOS, and elsewhere the OSC 52
+/// escape code, which asks the terminal to do it.
+fn copy_to_clipboard(text: &str) -> Res<()> {
+    #[cfg(windows)]
+    return windows_clipboard(text);
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        child.stdin.take().ok_or("no stdin")?.write_all(text.as_bytes())?;
+        return if child.wait()?.success() { Ok(()) } else { Err("pbcopy failed".into()) };
+    }
+    #[allow(unreachable_code)]
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    out.flush()?;
+    Ok(())
+}
+
+/// clip.exe can't be used: it guesses the text's encoding, and gets short non-ASCII text wrong.
+#[cfg(windows)]
+fn windows_clipboard(text: &str) -> Res<()> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 2;
+    let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    // SAFETY: the memory is allocated for `wide` and filled while locked. Once SetClipboardData succeeds the
+    // clipboard owns it; on every failure before that it is freed here.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if mem.is_null() {
+            return Err("out of memory".into());
+        }
+        let dest = GlobalLock(mem) as *mut u16;
+        if dest.is_null() {
+            GlobalFree(mem);
+            return Err("could not lock memory".into());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
+        GlobalUnlock(mem);
+        if OpenClipboard(GetConsoleWindow()) == 0 {
+            GlobalFree(mem);
+            return Err("the clipboard is in use".into());
+        }
+        EmptyClipboard();
+        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        if !ok {
+            GlobalFree(mem);
+            return Err("could not set the clipboard".into());
+        }
+    }
+    Ok(())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
 /// Rows of the input box drawn at this width, from 1 up to INPUT_MAX_ROWS.
 fn input_rows(input: &[char], width: u16) -> u16 {
     let width = width.saturating_sub(2).max(1) as usize;
@@ -601,6 +811,38 @@ mod tests {
 
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
+    }
+
+    /// Replaces the clipboard, so it only runs when asked: cargo test clipboard -- --ignored
+    #[test]
+    #[ignore]
+    fn clipboard_round_trip() {
+        copy_to_clipboard("é ✓\nfn x").unwrap();
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "(Get-Clipboard -Raw).ToCharArray() | % { [int]$_ }"])
+            .output()
+            .unwrap();
+        let got: String = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|n| char::from_u32(n.parse().unwrap()).unwrap()).collect();
+        assert_eq!(got, "é ✓\r\nfn x");
+    }
+
+    #[test]
+    fn base64_pads() {
+        assert_eq!(base64(b"hi"), "aGk=");
+        assert_eq!(base64(b"hey"), "aGV5");
+        assert_eq!(base64(b"h"), "aA==");
+        assert_eq!(base64(b""), "");
+    }
+
+    #[test]
+    fn selection_copies_across_wrapped_rows() {
+        let para = Paragraph::new(vec![Line::raw("hello world"), Line::raw("second line   ")]).wrap(Wrap { trim: false });
+        // At width 8: "hello " / "world" / "second " / "line". Select from "world" to "sec", dragging backwards.
+        let sel = Selection { anchor: (2, 2), head: (1, 0), dragged: true };
+        assert_eq!(selected_text(para.clone(), 8, &sel), "world\nsec");
+        let one = Selection { anchor: (0, 1), head: (0, 3), dragged: true };
+        assert_eq!(selected_text(para, 8, &one), "ell");
+        assert!(sel.contains(1, 7) && !sel.contains(2, 3) && !sel.contains(0, 7));
     }
 
     #[test]
