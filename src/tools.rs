@@ -487,7 +487,7 @@ fn guess_edit_path(cwd: &Path, args: &Value) -> Result<String, String> {
 
 /// Array arguments sometimes arrive as a string holding the JSON (the server passes on a value it couldn't
 /// parse as a string). Parse them here, or say exactly where the JSON is broken.
-fn unwrap_json_strings(args: &mut Value) -> Res<()> {
+pub fn unwrap_json_strings(args: &mut Value) -> Res<()> {
     for key in ["edits", "items"] {
         let Some(text) = args[key].as_str() else { continue };
         match serde_json::from_str::<Value>(text.trim()) {

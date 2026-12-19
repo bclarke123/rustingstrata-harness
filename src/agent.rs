@@ -608,7 +608,8 @@ impl Agent {
 
     /// The todo tool: replaces the plan and shows it.
     fn set_plan(&mut self, call: &ToolCall) -> Res<String> {
-        let args = tools::parse_args(&call.args)?;
+        let mut args = tools::parse_args(&call.args)?;
+        tools::unwrap_json_strings(&mut args)?;
         self.plan = todo::parse(&args)?;
         let list = todo::render(&self.plan);
         self.send(Ev::Todo(list.clone()));
