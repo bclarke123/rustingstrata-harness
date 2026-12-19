@@ -4,14 +4,14 @@ use crate::Res;
 use crate::agent::{Config, DECLINED, Ev, ServerInfo, Shared, ToAgent, decline_with, set_think};
 use crate::md;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
+use std::io::{self, Write};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -111,10 +111,14 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
 
     // init() enters the alternate screen and raw mode, and restores the terminal on panic.
     let mut terminal = ratatui::init();
-    // Mouse capture, for the scroll wheel. Terminals still select text with Shift held while dragging.
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    // Enable only button/drag tracking (modes 1000+1002) so mouse moves are not captured
+    // and the terminal can still use them for text selection.  Mode 1003 (all events)
+    // is deliberately omitted.
+    let _ = io::stdout().lock().write_all(b"\x1b[?1000h\x1b[?1002h");
+    let _ = io::stdout().lock().flush();
     let result = app.event_loop(&mut terminal, rx);
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = io::stdout().lock().write_all(b"\x1b[?1002l\x1b[?1000l");
+    let _ = io::stdout().lock().flush();
     ratatui::restore();
     result
 }
