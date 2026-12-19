@@ -152,6 +152,7 @@ pub fn parse_args(raw: &str) -> Res<Value> {
 pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<String> {
     let mut args = parse_args(&call.args)?;
     normalize_path(&mut args);
+    unwrap_json_strings(&mut args)?;
     let sent: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
     let sent = if sent.is_empty() { "none".to_string() } else { sent.join(", ") };
     let s = |k: &str| -> Res<String> {
@@ -484,6 +485,27 @@ fn guess_edit_path(cwd: &Path, args: &Value) -> Result<String, String> {
     }
 }
 
+/// Array arguments sometimes arrive as a string holding the JSON (the server passes on a value it couldn't
+/// parse as a string). Parse them here, or say exactly where the JSON is broken.
+fn unwrap_json_strings(args: &mut Value) -> Res<()> {
+    for key in ["edits", "items"] {
+        let Some(text) = args[key].as_str() else { continue };
+        match serde_json::from_str::<Value>(text.trim()) {
+            Ok(v) if v.is_array() => args[key] = v,
+            Ok(_) => return Err(format!("{key} must be a JSON array, [...]").into()),
+            Err(e) => {
+                let near: String = text.lines().nth(e.line().saturating_sub(1)).unwrap_or("").chars().skip(e.column().saturating_sub(40)).take(80).collect();
+                return Err(format!(
+                    "{key} must be a JSON array, and the text sent for it is not valid JSON ({e}), near: {near}\n\
+                     For edit_file, sending path, old_string and new_string (one edit per call) avoids this."
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize_path(args: &mut Value) {
     if args.get("path").is_some() {
         return;
@@ -703,6 +725,18 @@ mod tests {
         let (r, after) = raw_edit("inner", json!({"edits": edits}));
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(after, "x b c");
+    }
+
+    #[test]
+    fn edits_sent_as_a_string_are_parsed() {
+        let edits = json!([{"old_string": "b", "new_string": "B"}]).to_string();
+        let (r, after) = raw_edit("strung", json!({"path": "f.txt", "edits": edits}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(after, "a B c");
+        let (r, after) = raw_edit("badstr", json!({"path": "f.txt", "edits": "[{\"old_string\": \"b\", }]"}));
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("not valid JSON") && err.contains("near:"), "{err}");
+        assert_eq!(after, "a b c");
     }
 
     #[test]

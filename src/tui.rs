@@ -411,8 +411,8 @@ impl App<'_> {
     // ------------------------------------------------------------ drawing
 
     fn draw(&mut self, f: &mut Frame) {
-        let [main, status, input] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(input_rows(&self.input, f.area().width) + 2)])
+        let [status, main, input] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(input_rows(&self.input, f.area().width) + 2)])
                 .areas(f.area());
 
         let para = Paragraph::new(self.transcript()).wrap(Wrap { trim: false });
