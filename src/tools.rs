@@ -127,17 +127,6 @@ pub fn specs(shell: &Shell) -> Value {
           json!({"url": {"type": "string", "description": "The URL to fetch."},
                  "max_length": {"type": "integer", "description": "Maximum characters to return. Default 30000."}}),
           &["url"]),
-        f("memory_read",
-          "Read the project memory file (.harness/memory.md) and the global memory file (~/.harness/memory.md). \
-           These contain project context, coding conventions, and other details you should remember.",
-          json!({}),
-          &[]),
-        f("memory_write",
-          "Write to the project memory file (.harness/memory.md). Use this to record project details, \
-           decisions, patterns, and anything you will need to look up again. The global memory file \
-           (~/.harness/memory.md) is for personal preferences and global rules.",
-          json!({"content": {"type": "string", "description": "The full content to write to the memory file."}}),
-          &["content"]),
     ])
 }
 
@@ -463,37 +452,6 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             };
             Ok(result)
         }
-        "memory_read" => {
-            let mut parts = Vec::new();
-            let project = cwd.join(".harness").join("memory.md");
-            if let Ok(text) = std::fs::read_to_string(&project) {
-                parts.push(format!("## Project memory (.harness/memory.md)\n\n{text}"));
-            }
-            let global = home_dir().map(|h| h.join(".harness").join("memory.md"));
-            if let Some(ref g) = global {
-                if let Ok(text) = std::fs::read_to_string(g) {
-                    parts.push(format!("## Global memory (~/.harness/memory.md)\n\n{text}"));
-                }
-            }
-            if parts.is_empty() {
-                Ok("No memory files found yet. Use memory_write to create one.".into())
-            } else {
-                Ok(parts.join("\n\n"))
-            }
-        }
-        "memory_write" => {
-            let content = s("content")?;
-            let project = cwd.join(".harness").join("memory.md");
-            ui.show(Ev::ToolCall(format!("write project memory ({} lines)", content.lines().count())));
-            if let Some(no) = ui.approve() {
-                return Ok(no);
-            }
-            if let Some(dir) = project.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(&project, content.trim_start_matches('\u{feff}'))?;
-            Ok("wrote .harness/memory.md".to_string())
-        }
         other => Err(format!("unknown tool '{other}'").into()),
     }
 }
@@ -615,14 +573,6 @@ fn resolve(cwd: &Path, p: &str) -> PathBuf {
     } else {
         cwd.join(p)
     }
-}
-
-/// The user's home directory, for the global memory file at ~/.harness/memory.md.
-fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("USERPROFILE").ok().map(PathBuf::from))
 }
 
 /// Try to strip the cwd prefix from an absolute path, normalizing slashes first.
