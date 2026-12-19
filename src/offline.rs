@@ -44,9 +44,13 @@ pub fn detect() -> &'static Services {
             resp.status().is_success().then(|| resp.body_mut().read_to_string().ok()).flatten()
         };
         let kiwix = base("HARNESS_KIWIX", "http://127.0.0.1:8090");
-        // The catalog names the books served; the first whose name starts with "wikipedia" is the one.
+        // Each catalog entry links to its book as /content/<book>, the name URLs use (the entry's <name> is
+        // another, shorter one). The first Wikipedia book is the one.
         let wiki = get(&format!("{kiwix}/catalog/v2/entries?count=50")).and_then(|xml| {
-            tags(&xml, "name").into_iter().find(|n| n.starts_with("wikipedia")).map(|book| (kiwix.clone(), book))
+            xml.split("<entry>").skip(1).find_map(|entry| {
+                let book = entry.split("href=\"/content/").nth(1)?.split('"').next()?.to_string();
+                book.starts_with("wikipedia").then(|| (kiwix.clone(), book))
+            })
         });
         let photon = base("HARNESS_PHOTON", "http://127.0.0.1:2322");
         let photon = get(&format!("{photon}/api?q=a&limit=1")).map(|_| photon);
@@ -214,21 +218,55 @@ fn wiki_search(base: &str, book: &str, query: &str) -> Res<Vec<(String, String)>
     Ok(hits)
 }
 
-fn wiki_read(base: &str, book: &str, title: &str, offset: usize) -> Res<String> {
-    let path = encode_path(&title.replace(' ', "_"));
-    let mut found = None;
+/// An article's HTML by its path (the title with underscores), or None when there is none.
+fn fetch_article(base: &str, book: &str, path: &str) -> Res<Option<String>> {
+    let path = encode_path(path);
     // Newer Wikipedia files keep articles at the top level, older ones under A/.
     for url in [format!("{base}/content/{book}/{path}"), format!("{base}/content/{book}/A/{path}")] {
         let (status, body) = get_text(&url, &[])?;
         if status == 200 {
-            found = Some(body);
-            break;
+            return Ok(Some(body));
         }
     }
-    let Some(html) = found else {
-        let near: Vec<String> = wiki_search(base, book, title)?.into_iter().map(|(t, _)| t).take(5).collect();
-        return Err(format!("no article is titled \"{title}\". Close matches: {}", near.join("; ")).into());
-    };
+    Ok(None)
+}
+
+/// Article titles starting like `term`, ignoring case, as (title, path).
+fn suggest(base: &str, book: &str, term: &str) -> Res<Vec<(String, String)>> {
+    let v = get_json(&format!("{base}/suggest"), &[("content", book), ("term", term), ("count", "8")])?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["kind"] == "path")
+        .filter_map(|s| Some((html::decode(s["value"].as_str()?), s["path"].as_str()?.to_string())))
+        .collect())
+}
+
+fn wiki_read(base: &str, book: &str, title: &str, offset: usize) -> Res<String> {
+    let mut title = title.to_string();
+    let mut html = fetch_article(base, book, &title.replace(' ', "_"))?;
+    if html.is_none() {
+        // Titles are case-sensitive in the file. Suggestions are not, and trimming the end of a misspelled title
+        // until some appear finds what was meant.
+        let mut term = title.clone();
+        let mut near = suggest(base, book, &term)?;
+        while near.is_empty() && term.chars().count() > 4 && title.chars().count() - term.chars().count() < 6 {
+            term.pop();
+            near = suggest(base, book, &term)?;
+        }
+        match near.iter().find(|(t, _)| t.eq_ignore_ascii_case(&title)) {
+            Some((t, path)) => {
+                html = fetch_article(base, book, path)?;
+                title = t.clone();
+            }
+            None => {
+                let list: Vec<&str> = near.iter().map(|(t, _)| t.as_str()).collect();
+                let hint = if list.is_empty() { String::new() } else { format!(" Titles like it: {}.", list.join("; ")) };
+                return Err(format!("no article is titled \"{title}\".{hint} Or search with query.").into());
+            }
+        }
+    }
+    let html = html.ok_or(format!("could not read \"{title}\""))?;
     let text = without_end_matter(&html::to_text(&html));
     let total = text.chars().count();
     if offset >= total {
@@ -236,7 +274,8 @@ fn wiki_read(base: &str, book: &str, title: &str, offset: usize) -> Res<String> 
     }
     let part: String = text.chars().skip(offset).take(WIKI_PAGE).collect();
     let end = offset + part.chars().count();
-    let mut out = format!("# {title}\n\n{part}");
+    // The article starts with its own title as a heading; a later part gets one saying where it is.
+    let mut out = if offset == 0 { part } else { format!("# {title} (continued from {offset})\n\n{part}") };
     if end < total {
         out.push_str(&format!("\n\n[{} more characters: call wiki with title \"{title}\" and offset {end}]", total - end));
     }
@@ -249,6 +288,10 @@ fn without_end_matter(text: &str) -> String {
     let mut out = Vec::new();
     for line in text.lines() {
         if line.starts_with("## ") && END.contains(&line[3..].trim()) {
+            break;
+        }
+        // kiwix's footer on every article.
+        if line.starts_with("This article is issued from Wikipedia") {
             break;
         }
         out.push(line);
@@ -448,6 +491,46 @@ fn route(base: &str, photon: Option<&str>, args: &Value, ui: &dyn Ui) -> Res<Str
 mod tests {
     use super::*;
 
+    /// Shows nothing and approves everything.
+    struct Quiet;
+    impl Ui for Quiet {
+        fn show(&self, _: Ev) {}
+        fn approve(&self) -> Option<String> {
+            None
+        }
+        fn send_to_agent(&self, _: crate::agent::ToAgent) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Against the running servers: cargo test live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_servers() {
+        let s = detect();
+        println!("{:?} {:?} {:?}", s.wiki, s.photon, s.graphhopper);
+        for (tool, args) in [
+            ("wiki", json!({"query": "lake champlain"})),
+            ("wiki", json!({"title": "Lake Champlain"})),
+            ("wiki", json!({"title": "Lake Champlain", "offset": 12000})),
+            ("wiki", json!({"title": "Lake Champlainn"})),
+            ("wiki", json!({"title": "lake champlain bridge"})),
+            ("places", json!({"query": "Burlington, Vermont"})),
+            ("places", json!({"query": "hospital", "near": "44.4759,-73.2121", "tag": "amenity:hospital"})),
+            ("places", json!({"at": "44.4759,-73.2121"})),
+            ("route", json!({"from": "Burlington, Vermont", "to": "Montreal, Quebec"})),
+            ("route", json!({"from": "44.4759,-73.2121", "to": "Church Street Marketplace, Burlington", "mode": "foot"})),
+        ] {
+            let out = match run(tool, &args, &Quiet) {
+                Some(Ok(text)) => text,
+                Some(Err(e)) => format!("ERROR {e}"),
+                None => "not a tool".into(),
+            };
+            let shown: String = out.chars().take(900).collect();
+            println!("\n=== {tool} {args}\n{shown}");
+        }
+    }
+
     #[test]
     fn parses_coordinates() {
         assert_eq!(coords("44.4759, -73.2121"), Some((44.4759, -73.2121)));
@@ -478,6 +561,7 @@ mod tests {
     fn reads_xml_tags_and_cuts_end_matter() {
         assert_eq!(tags("<a><name>x &amp; y</name><name>z</name></a>", "name"), ["x & y", "z"]);
         assert_eq!(without_end_matter("Intro\n## History\nOld\n## References\n1. A book"), "Intro\n## History\nOld");
+        assert_eq!(without_end_matter("Text\nThis article is issued from Wikipedia. The text is ..."), "Text");
         assert_eq!(encode_path("C++_(language)"), "C%2B%2B_(language)");
     }
 }

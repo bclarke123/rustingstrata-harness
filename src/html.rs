@@ -13,6 +13,8 @@ pub fn to_text(html: &str) -> String {
     // While Some, everything is dropped until this element closes: (its name, nesting depth).
     let mut skip: Option<(String, usize)> = None;
     let mut pre = 0usize;
+    // Inside a table cell, blocks and line breaks become spaces, so each table row stays on one line.
+    let mut cell = 0usize;
     let mut rest = html;
     while !rest.is_empty() {
         let Some(lt) = rest.find('<') else {
@@ -59,7 +61,22 @@ pub fn to_text(html: &str) -> String {
             continue;
         }
 
+        let blocky = matches!(
+            name.as_str(),
+            "p" | "div" | "section" | "article" | "table" | "ul" | "ol" | "dl" | "blockquote" | "figure" | "h1" | "h2"
+                | "h3" | "h4" | "h5" | "h6" | "dd" | "dt" | "caption" | "br" | "tr" | "pre"
+        );
+        if cell > 0 && blocky && !matches!(name.as_str(), "td" | "th") {
+            soft_space(&mut out);
+            continue;
+        }
         match (name.as_str(), closing) {
+            ("li", false) if cell > 0 => {
+                if !out.ends_with("| ") && !out.ends_with('\n') {
+                    out.push_str("; ");
+                }
+            }
+            ("td" | "th", true) => cell = cell.saturating_sub(1),
             ("pre", false) => {
                 pre += 1;
                 block(&mut out);
@@ -74,11 +91,17 @@ pub fn to_text(html: &str) -> String {
                 out.push_str("- ");
             }
             ("td" | "th", false) => {
+                cell += 1;
                 if !out.ends_with('\n') && !out.is_empty() {
+                    let trimmed = out.trim_end_matches(' ').len();
+                    out.truncate(trimmed);
                     out.push_str(" | ");
                 }
             }
-            ("tr", _) => line(&mut out),
+            ("tr", _) => {
+                cell = 0;
+                line(&mut out);
+            }
             (h @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6"), false) => {
                 block(&mut out);
                 let level = h[1..].parse::<usize>().unwrap_or(2);
@@ -115,6 +138,12 @@ fn push_text(out: &mut String, text: &str, pre: bool) {
             out.push(' ');
         }
         out.push_str(word);
+    }
+}
+
+fn soft_space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+        out.push(' ');
     }
 }
 
@@ -228,6 +257,13 @@ mod tests {
     fn nested_skipped_elements_end_at_their_own_close() {
         let html = r#"<div class="navbox"><div>inner</div><div>more</div></div><p>kept</p>"#;
         assert_eq!(to_text(html), "kept");
+    }
+
+    #[test]
+    fn table_cells_stay_on_one_line() {
+        let html = "<table><tr><th>Primary inflows</th><td><div>Otter Creek</div><div>Winooski River</div></td></tr>\
+                    <tr><th>Basin</th><td><ul><li>Canada</li><li>United States</li></ul></td></tr></table><p>After</p>";
+        assert_eq!(to_text(html), "Primary inflows | Otter Creek Winooski River\nBasin | Canada; United States\n\nAfter");
     }
 
     #[test]
