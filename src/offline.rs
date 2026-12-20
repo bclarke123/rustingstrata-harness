@@ -98,12 +98,13 @@ pub fn specs() -> Vec<Value> {
         out.push(f(
             "places",
             "Find places in North America from offline OpenStreetMap data: towns, addresses, businesses, landmarks. \
-             Returns names, addresses and coordinates. With near, results are sorted by distance from that point. \
-             With at and no query, returns the address at a point.",
+             Returns names, addresses and coordinates. With near, only places around there, nearest first: to find \
+             the nearest gas station, give tag amenity:fuel and near, with no query. With at and no query, returns \
+             the address at a point.",
             json!({"query": {"type": "string", "description": "A place, address or business, such as \"Lake Placid\", \
                                 \"1 Main St, Burlington VT\" or \"Mount Royal\". Add the state or province to narrow it down."},
-                   "near": {"type": "string", "description": "lat,lon to search around."},
-                   "tag": {"type": "string", "description": "Only this kind of place, as an OpenStreetMap key:value: \
+                   "near": {"type": "string", "description": "Where to search around: lat,lon, or a place such as \"Burlington, VT\"."},
+                   "tag": {"type": "string", "description": "Only this kind of place, as an OpenStreetMap key:value; needs no query: \
                                 amenity:fuel, amenity:hospital, amenity:restaurant, amenity:cafe, shop:supermarket, \
                                 tourism:hotel, amenity:pharmacy, tourism:attraction."},
                    "at": {"type": "string", "description": "lat,lon: the address at this point."},
@@ -367,7 +368,7 @@ fn point(f: &Value) -> Option<(f64, f64)> {
 fn places(base: &str, args: &Value, ui: &dyn Ui) -> Res<String> {
     let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
     let query = args["query"].as_str().map(str::trim).filter(|q| !q.is_empty());
-    if query.is_none() {
+    if query.is_none() && args["tag"].as_str().is_none_or(|t| t.trim().is_empty()) {
         let at = args["at"].as_str().ok_or("places needs query, or at (lat,lon) to find the address at a point")?;
         let (lat, lon) = coords(at).ok_or(format!("at must be lat,lon, like 44.4759,-73.2121, not {at}"))?;
         ui.show(Ev::ToolCall(format!("places: address at {lat},{lon}")));
@@ -377,49 +378,81 @@ fn places(base: &str, args: &Value, ui: &dyn Ui) -> Res<String> {
             None => format!("No address found near {lat},{lon}."),
         });
     }
-    let query = query.unwrap();
-    let near = match args["near"].as_str() {
-        Some(n) => Some(coords(n).ok_or(format!("near must be lat,lon, like 44.4759,-73.2121, not {n}"))?),
+    let tag = args["tag"].as_str().map(str::trim).filter(|t| !t.is_empty());
+    if query.is_none() && args["near"].as_str().is_none_or(|n| n.trim().is_empty()) {
+        return Err("a tag on its own needs near: the place to search around".into());
+    }
+    let near = match args["near"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => Some(locate(Some(base), n)?),
         None => None,
     };
-    let tag = args["tag"].as_str().map(str::trim).filter(|t| !t.is_empty());
     ui.show(Ev::ToolCall(format!(
-        "places: {query}{}{}",
+        "places: {}{}{}",
+        query.unwrap_or(""),
         tag.map(|t| format!(" [{t}]")).unwrap_or_default(),
-        near.map(|(a, b)| format!(" near {a:.3},{b:.3}")).unwrap_or_default()
+        near.as_ref().map(|(_, name)| format!(" near {name}")).unwrap_or_default()
     )));
-    // Ask for more when sorting by distance, so the nearest are among them.
-    let fetch = if near.is_some() { (limit * 4).min(50) } else { limit }.to_string();
-    let mut q: Vec<(&str, String)> = vec![("q", query.to_string()), ("limit", fetch), ("lang", "en".into())];
-    if let Some((lat, lon)) = near {
-        q.push(("lat", lat.to_string()));
-        q.push(("lon", lon.to_string()));
-    }
-    if let Some(t) = tag {
-        q.push(("osm_tag", t.to_string()));
-    }
-    let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let v = get_json(&format!("{base}/api"), &q)?;
-    let mut found: Vec<&Value> = v["features"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let near_point = near.as_ref().map(|(p, _)| *p);
+    let found = search(base, query, tag, near_point, limit)?;
+    let query = query.unwrap_or_else(|| tag.unwrap_or(""));
     if found.is_empty() {
         return Ok(format!("Nothing found for \"{query}\". Check the spelling, or add or drop the town or state."));
-    }
-    if let Some(n) = near {
-        found.sort_by(|a, b| {
-            let d = |f: &Value| point(f).map_or(f64::MAX, |p| distance_km(n, p));
-            d(a).total_cmp(&d(b))
-        });
     }
     let lines: Vec<String> = found
         .iter()
         .take(limit)
         .enumerate()
         .map(|(i, f)| {
-            let away = near.zip(point(f)).map(|(n, p)| format!(" — {} away", km_mi(distance_km(n, p)))).unwrap_or_default();
+            let away = near_point.zip(point(f)).map(|(n, p)| format!(" — {} away", km_mi(distance_km(n, p)))).unwrap_or_default();
             format!("{}. {}{away}", i + 1, describe(f))
         })
         .collect();
     Ok(lines.join("\n"))
+}
+
+/// Kilometres from the point to search within, widening until enough are found.
+const RADII_KM: [f64; 4] = [8.0, 40.0, 150.0, 600.0];
+
+/// Photon features for a name and/or a kind of place. Near a point, only places within a box around it,
+/// widening until there are enough, nearest first.
+fn search(base: &str, query: Option<&str>, tag: Option<&str>, near: Option<(f64, f64)>, limit: usize) -> Res<Vec<Value>> {
+    let url = format!("{base}/api");
+    let mut q: Vec<(&str, String)> = vec![("lang", "en".into())];
+    if let Some(text) = query {
+        q.push(("q", text.to_string()));
+    }
+    if let Some(t) = tag {
+        // Category search needs no text: osm.amenity.fuel finds every fuel station.
+        let t = t.trim_start_matches("osm.").replacen([':', '='], ".", 1);
+        if !t.contains('.') {
+            return Err(format!("tag must be an OpenStreetMap key:value such as amenity:fuel, not {t}").into());
+        }
+        q.push(("include", format!("osm.{t}")));
+    }
+    let fetch = |extra: &[(&str, String)], n: usize| -> Res<Vec<Value>> {
+        let n = n.to_string();
+        let all: Vec<(&str, &str)> =
+            q.iter().chain(extra).map(|(k, v)| (*k, v.as_str())).chain([("limit", n.as_str())]).collect();
+        let v = get_json(&url, &all)?;
+        if let Some(m) = v["message"].as_str() {
+            return Err(format!("Photon: {m}").into());
+        }
+        Ok(v["features"].as_array().cloned().unwrap_or_default())
+    };
+    let Some((lat, lon)) = near else { return fetch(&[], limit) };
+    let mut found = Vec::new();
+    for km in RADII_KM {
+        let dlat = km / 111.0;
+        let dlon = km / (111.0 * lat.to_radians().cos().max(0.1));
+        let bbox = format!("{},{},{},{}", lon - dlon, lat - dlat, lon + dlon, lat + dlat);
+        found = fetch(&[("lat", lat.to_string()), ("lon", lon.to_string()), ("bbox", bbox)], (limit * 3).min(50))?;
+        if found.len() >= limit {
+            break;
+        }
+    }
+    let d = |f: &Value| point(f).map_or(f64::MAX, |p| distance_km((lat, lon), p));
+    found.sort_by(|a, b| d(a).total_cmp(&d(b)));
+    Ok(found)
 }
 
 // ------------------------------------------------------------------ route
@@ -516,7 +549,11 @@ mod tests {
             ("wiki", json!({"title": "Lake Champlainn"})),
             ("wiki", json!({"title": "lake champlain bridge"})),
             ("places", json!({"query": "Burlington, Vermont"})),
-            ("places", json!({"query": "hospital", "near": "44.4759,-73.2121", "tag": "amenity:hospital"})),
+            ("places", json!({"near": "44.4759,-73.2121", "tag": "amenity:hospital"})),
+            ("places", json!({"near": "Burlington, Vermont", "tag": "amenity:fuel"})),
+            ("places", json!({"query": "pizza", "near": "Burlington, Vermont"})),
+            ("places", json!({"near": "Lake Placid, NY", "tag": "amenity:hospital", "limit": 3})),
+            ("places", json!({"tag": "amenity:fuel"})),
             ("places", json!({"at": "44.4759,-73.2121"})),
             ("route", json!({"from": "Burlington, Vermont", "to": "Montreal, Quebec"})),
             ("route", json!({"from": "44.4759,-73.2121", "to": "Church Street Marketplace, Burlington", "mode": "foot"})),
