@@ -1,0 +1,51 @@
+# GraphHopper: offline directions for North America, served at http://localhost:8989.
+# Build the routing graph once (with the LLM server stopped, it needs most of the RAM):
+#   ..\tools\jdk-25.0.5.1+2-jre\bin\java -Xmx24g -jar graphhopper-web-11.1.jar import config.yml
+# Then serve it (little memory: the graph is memory-mapped from disk):
+#   ..\tools\jdk-25.0.5.1+2-jre\bin\java -Xmx2g -jar graphhopper-web-11.1.jar server config.yml
+graphhopper:
+  datareader.file: D:/offline-data/osm/north-america-latest.osm.pbf
+  graph.location: D:/offline-data/graphhopper/graph-cache
+  profiles:
+    - name: car
+      custom_model_files: [car.json]
+    - name: foot
+      custom_model_files: [foot.json]
+    - name: bike
+      custom_model_files: [bike.json]
+  # Fast routing (contraction hierarchies) for driving, where routes are long. Walking and cycling routes are short
+  # enough for plain search, and skipping their preparation saves memory and hours of import.
+  profiles_ch:
+    - profile: car
+  profiles_lm: []
+  graph.encoded_values: car_access, car_average_speed, road_access, foot_access, foot_priority, foot_average_speed, foot_road_access, bike_access, bike_priority, bike_average_speed, bike_road_access, hike_rating, mtb_rating, country, road_class, road_environment, max_speed
+  prepare.min_network_size: 200
+  prepare.subnetworks.threads: 1
+  routing.snap_preventions_default: tunnel, bridge, ferry
+  routing.non_ch.max_waypoint_distance: 1000000
+  # Empty: walking and cycling need footways, paths and steps too.
+  import.osm.ignored_highways: ""
+  # Memory-mapped: the graph stays on disk and the OS caches what is used, so serving needs little heap.
+  graph.dataaccess.default_type: MMAP
+server:
+  application_connectors:
+  - type: http
+    port: 8989
+    bind_host: localhost
+    max_request_header_size: 50k
+  request_log:
+      appenders: []
+  admin_connectors:
+  - type: http
+    port: 8990
+    bind_host: localhost
+logging:
+  appenders:
+    - type: file
+      time_zone: UTC
+      current_log_filename: logs/graphhopper.log
+      log_format: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+      archive: false
+    - type: console
+      time_zone: UTC
+      log_format: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level %logger{36} - %msg%n"

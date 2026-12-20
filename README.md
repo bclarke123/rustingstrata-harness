@@ -70,7 +70,8 @@ The agent's tools:
 ### Offline data
 
 Four more tools are offered when their server answers at startup (the banner lists them). Start the servers with
-`D:\offline-data\start-offline.ps1`, stop them with `-Stop`.
+`D:\offline-data\start-offline.ps1`, stop them with `-Stop`. To set the data and servers up from scratch, see
+[OFFLINE.md](OFFLINE.md).
 
 | Tool | Server | Description |
 |---|---|---|

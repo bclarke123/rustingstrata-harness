@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Offline map</title>
+<link rel="stylesheet" href="lib/maplibre-gl.css">
+<script src="lib/pmtiles.js"></script>
+<script src="lib/basemaps.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1d2430; }
+  #map { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 10px; left: 10px; z-index: 2; width: 320px; max-height: calc(100% - 40px);
+    overflow: auto; background: #fff; border-radius: 8px; box-shadow: 0 1px 6px rgb(0 0 0 / 25%); display: none;
+  }
+  #panel header { padding: 12px 14px 8px; }
+  #panel h1 { font-size: 16px; margin: 0 0 4px; }
+  #panel .summary { color: #4a5568; }
+  #panel ol { margin: 0; padding: 0 14px 8px 36px; }
+  #panel li { padding: 3px 0; }
+  #panel li.place { cursor: pointer; }
+  #panel li.place:hover { color: #1f6feb; }
+  #panel details { border-top: 1px solid #e5e7eb; padding: 8px 14px; }
+  #panel summary { cursor: pointer; color: #4a5568; }
+  #panel details ol { padding: 6px 0 0 22px; }
+  #where {
+    position: absolute; bottom: 30px; left: 10px; z-index: 2; background: #fff; padding: 4px 8px;
+    border-radius: 4px; box-shadow: 0 1px 4px rgb(0 0 0 / 25%); font: 12px ui-monospace, monospace; display: none;
+  }
+  #notice {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 3; background: #fff;
+    padding: 16px 20px; border-radius: 8px; box-shadow: 0 1px 8px rgb(0 0 0 / 30%); max-width: 420px; display: none;
+  }
+  .pin {
+    width: 26px; height: 26px; border-radius: 50%; background: #1f6feb; color: #fff; border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 40%); display: flex; align-items: center; justify-content: center;
+    font: bold 12px system-ui, sans-serif; cursor: pointer;
+  }
+  .pin.start { background: #2da44e; }
+  .pin.end { background: #cf222e; }
+  .maplibregl-popup-content { font: 13px/1.4 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel"></div>
+<div id="where" title="Click the map to see a point's coordinates; click here to copy them"></div>
+<div id="notice"></div>
+<script type="module">
+import * as maplibregl from './lib/maplibre-gl.mjs';
+
+const origin = location.origin;
+const TILES = '/tiles/na.pmtiles';
+const params = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+function notice(html) { $('notice').innerHTML = html; $('notice').style.display = 'block'; }
+
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', protocol.tile);
+
+// Tell the user plainly if the map data is missing, instead of showing a blank map.
+fetch(TILES, { headers: { Range: 'bytes=0-15' } }).then((r) => {
+  if (!r.ok) notice(`<b>No map data yet.</b><br>The viewer looks for <code>D:\\offline-data\\tiles\\na.pmtiles</code>, which <code>download-tiles.ps1</code> creates.`);
+}).catch(() => notice('<b>The map server is not answering.</b><br>Start it with <code>D:\\offline-data\\start-offline.ps1</code>.'));
+
+// A saved view ({ title, summary, steps, features }) is loaded first, so its route can be part of the style
+// from the start instead of being added once the map has loaded.
+const viewId = params.get('view');
+let view = null;
+if (viewId) {
+  try {
+    const r = await fetch(`/views/${encodeURIComponent(viewId)}.json`);
+    if (!r.ok) throw r.status;
+    view = await r.json();
+  } catch (e) {
+    notice(`Could not load map view ${esc(viewId)} (${esc(e)}).`);
+  }
+}
+const features = view?.features?.features ?? [];
+const lines = features.filter((f) => f.geometry?.type?.includes('LineString'));
+const points = features.filter((f) => f.geometry?.type === 'Point');
+
+const layers = basemaps.layers('protomaps', basemaps.namedFlavor('light'), { lang: 'en' });
+const sources = {
+  protomaps: {
+    type: 'vector',
+    url: `pmtiles://${origin}${TILES}`,
+    attribution: '<a href="https://openstreetmap.org/copyright">© OpenStreetMap</a> · <a href="https://protomaps.com">Protomaps</a>',
+  },
+};
+if (lines.length) {
+  sources.route = { type: 'geojson', data: { type: 'FeatureCollection', features: lines } };
+  // Under the place labels, so town names stay readable on top of the route.
+  const firstLabel = layers.findIndex((l) => l.type === 'symbol');
+  const at = firstLabel < 0 ? layers.length : firstLabel;
+  layers.splice(at, 0,
+    { id: 'route-casing', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#fff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 5, 14, 11] } },
+    { id: 'route', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#1f6feb', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 3, 14, 7] } });
+}
+
+// Where to look: everything in the view, else ?lat=&lon=&z=, else the URL's #zoom/lat/lon, else North America.
+const bounds = new maplibregl.LngLatBounds();
+const extend = (c) => (typeof c[0] === 'number' ? bounds.extend(c) : c.forEach(extend));
+features.forEach((f) => f.geometry && extend(f.geometry.coordinates));
+const camera = { center: [-98, 45], zoom: 3 };
+if (points.length === 1 && !lines.length) Object.assign(camera, { center: points[0].geometry.coordinates, zoom: 15 });
+else if (!bounds.isEmpty()) Object.assign(camera, { bounds, fitBoundsOptions: { padding: { top: 60, bottom: 60, left: 360, right: 60 }, maxZoom: 16 } });
+else if (params.has('lat') && params.has('lon')) Object.assign(camera, { center: [+params.get('lon'), +params.get('lat')], zoom: +(params.get('z') ?? 14) });
+
+const map = new maplibregl.Map({
+  container: 'map',
+  ...camera,
+  hash: !view,
+  style: { version: 8, glyphs: `${origin}/fonts/{fontstack}/{range}.pbf`, sprite: `${origin}/sprites/v4/light`, sources, layers },
+});
+map.addControl(new maplibregl.NavigationControl(), 'top-right');
+map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-right');
+map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+
+// Click anywhere to see its coordinates, ready to paste to the assistant.
+map.on('click', (e) => {
+  const w = $('where');
+  w.textContent = `${e.lngLat.lat.toFixed(5)},${e.lngLat.lng.toFixed(5)}`;
+  w.style.display = 'block';
+});
+$('where').addEventListener('click', () => navigator.clipboard?.writeText($('where').textContent));
+
+if (view) {
+  document.title = view.title ? `${view.title} · Offline map` : 'Offline map';
+  const routed = lines.length > 0;
+  points.forEach((f, i) => {
+    const p = f.properties ?? {};
+    const el = document.createElement('div');
+    el.className = 'pin' + (routed && i === 0 ? ' start' : routed && i === points.length - 1 ? ' end' : '');
+    el.textContent = p.label ?? i + 1;
+    const popup = new maplibregl.Popup({ offset: 16 }).setHTML(
+      `<b>${esc(p.name)}</b>${p.description ? `<br>${esc(p.description)}` : ''}`);
+    new maplibregl.Marker({ element: el }).setLngLat(f.geometry.coordinates).setPopup(popup).addTo(map);
+  });
+
+  const panel = $('panel');
+  let html = `<header><h1>${esc(view.title || 'Map')}</h1>${view.summary ? `<div class="summary">${esc(view.summary)}</div>` : ''}</header>`;
+  if (points.length) {
+    html += '<ol>' + points.map((f, i) =>
+      `<li class="place" data-i="${i}" value="${esc(f.properties?.label ?? i + 1)}">${esc(f.properties?.name)}</li>`).join('') + '</ol>';
+  }
+  if (view.steps?.length) {
+    html += `<details><summary>${view.steps.length} steps</summary><ol>${view.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></details>`;
+  }
+  panel.innerHTML = html;
+  panel.style.display = 'block';
+  panel.querySelectorAll('li.place').forEach((li) => li.addEventListener('click', () => {
+    map.flyTo({ center: points[+li.dataset.i].geometry.coordinates, zoom: Math.max(map.getZoom(), 15) });
+  }));
+}
+</script>
+</body>
+</html>
