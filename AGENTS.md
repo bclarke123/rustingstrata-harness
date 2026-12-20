@@ -17,7 +17,7 @@ own harness.
 - `src/tui.rs`: the ratatui full-screen interface.
 - `src/plain.rs`: line-based mode, used when stdin or stdout is not a terminal, or with `--plain`.
 - `src/server.rs`: health checks, and starting RustingStrata when nothing answers.
-- `src/offline.rs`: the wiki, places and route tools, for offline data servers (kiwix-serve, Photon, GraphHopper);
+- `src/offline.rs`: the wiki, places, route and map tools, for offline data servers (kiwix-serve, Photon, GraphHopper, mapserve);
   each is offered only when its server answers at startup.
 - `src/html.rs`: HTML to readable text, for web_fetch and wiki.
 

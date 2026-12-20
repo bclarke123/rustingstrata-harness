@@ -1,9 +1,10 @@
 //! Tools for offline data sets served on this computer: Wikipedia through kiwix-serve, places and addresses
-//! through Photon, and directions through GraphHopper. Each tool is offered only when its server answers at
-//! startup (see `detect`), so a coding session doesn't carry them.
+//! through Photon, directions through GraphHopper, and maps in the browser through mapserve. Each tool is
+//! offered only when its server answers at startup (see `detect`), so a coding session doesn't carry them.
 //!
-//! Addresses: HARNESS_KIWIX (default http://127.0.0.1:8090), HARNESS_PHOTON (http://127.0.0.1:2322) and
-//! HARNESS_GRAPHHOPPER (http://127.0.0.1:8989).
+//! Addresses: HARNESS_KIWIX (default http://127.0.0.1:8090), HARNESS_PHOTON (http://127.0.0.1:2322),
+//! HARNESS_GRAPHHOPPER (http://127.0.0.1:8989) and HARNESS_MAP (http://127.0.0.1:8070). Set HARNESS_NO_BROWSER
+//! to make the map tool save views without opening a browser.
 
 use crate::Res;
 use crate::agent::Ev;
@@ -23,6 +24,8 @@ pub struct Services {
     wiki: Option<(String, String)>,
     photon: Option<String>,
     graphhopper: Option<String>,
+    /// mapserve, which shows map views in the browser.
+    map: Option<String>,
 }
 
 static SERVICES: OnceLock<Services> = OnceLock::new();
@@ -56,7 +59,9 @@ pub fn detect() -> &'static Services {
         let photon = get(&format!("{photon}/api?q=a&limit=1")).map(|_| photon);
         let gh = base("HARNESS_GRAPHHOPPER", "http://127.0.0.1:8989");
         let graphhopper = get(&format!("{gh}/health")).map(|_| gh);
-        Services { wiki, photon, graphhopper }
+        let map = base("HARNESS_MAP", "http://127.0.0.1:8070");
+        let map = get(&format!("{map}/health")).map(|_| map);
+        Services { wiki, photon, graphhopper, map }
     })
 }
 
@@ -64,7 +69,7 @@ pub fn detect() -> &'static Services {
 pub fn summary() -> Option<String> {
     let s = detect();
     let names: Vec<&str> =
-        [("wiki", s.wiki.is_some()), ("places", s.photon.is_some()), ("route", s.graphhopper.is_some())]
+        [("wiki", s.wiki.is_some()), ("places", s.photon.is_some()), ("route", s.graphhopper.is_some()), ("map", s.map.is_some())]
             .into_iter()
             .filter_map(|(n, on)| on.then_some(n))
             .collect();
@@ -124,6 +129,20 @@ pub fn specs() -> Vec<Value> {
             &["from", "to"],
         ));
     }
+    if s.map.is_some() {
+        out.push(f(
+            "map",
+            "Show places on a map in the browser on this computer (offline map of North America). Each place \
+             gets a numbered marker. With route true, also draws the route through the places in order, the first \
+             being the start, with its distance, time and steps. Use it when the user asks to see something on a map.",
+            json!({"places": {"type": "array", "items": {"type": "string"}, "description": "Place names or addresses \
+                                (looked up like the places tool; say which state or province) or lat,lon."},
+                   "route": {"type": "boolean", "description": "Draw the route through the places, in order."},
+                   "mode": {"type": "string", "enum": ["car", "foot", "bike"], "description": "For route; default car."},
+                   "title": {"type": "string", "description": "A heading for the map."}}),
+            &["places"],
+        ));
+    }
     out
 }
 
@@ -143,6 +162,10 @@ pub fn run(name: &str, args: &Value, ui: &dyn Ui) -> Option<Res<String>> {
         "route" => match &s.graphhopper {
             Some(base) => route(base, s.photon.as_deref(), args, ui),
             None => missing("GraphHopper"),
+        },
+        "map" => match &s.map {
+            Some(base) => show_map(base, s.graphhopper.as_deref(), s.photon.as_deref(), args, ui),
+            None => missing("map (mapserve)"),
         },
         _ => return None,
     })
@@ -473,51 +496,186 @@ fn hours_min(ms: u64) -> String {
     if min < 60 { format!("{min} min") } else { format!("{} h {:02} min", min / 60, min % 60) }
 }
 
-fn route(base: &str, photon: Option<&str>, args: &Value, ui: &dyn Ui) -> Res<String> {
-    let mode = args["mode"].as_str().unwrap_or("car");
-    if !["car", "foot", "bike"].contains(&mode) {
-        return Err(format!("mode must be car, foot or bike, not {mode}").into());
-    }
-    let mut names = vec![args["from"].as_str().ok_or("route needs from")?.to_string()];
-    names.extend(args["via"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)));
-    names.push(args["to"].as_str().ok_or("route needs to")?.to_string());
-    ui.show(Ev::ToolCall(format!("route ({mode}): {}", names.join(" → "))));
+fn check_mode(mode: &str) -> Res<()> {
+    if ["car", "foot", "bike"].contains(&mode) { Ok(()) } else { Err(format!("mode must be car, foot or bike, not {mode}").into()) }
+}
 
+fn how(mode: &str) -> &'static str {
+    match mode {
+        "foot" => "on foot",
+        "bike" => "by bike",
+        _ => "by car",
+    }
+}
+
+/// A route found by GraphHopper.
+struct Plan {
+    /// Each stop's coordinates and the place it matched.
+    stops: Vec<((f64, f64), String)>,
+    km: f64,
+    ms: u64,
+    /// Each turn-by-turn step and its length in km.
+    steps: Vec<(String, f64)>,
+    /// The route's line, as GeoJSON [lon, lat] pairs.
+    line: Vec<Value>,
+}
+
+fn plan(base: &str, photon: Option<&str>, names: &[String], mode: &str) -> Res<Plan> {
     let stops: Vec<((f64, f64), String)> = names.iter().map(|n| locate(photon, n)).collect::<Res<_>>()?;
     let points: Vec<String> = stops.iter().map(|((lat, lon), _)| format!("{lat},{lon}")).collect();
     let mut q: Vec<(&str, &str)> = points.iter().map(|p| ("point", p.as_str())).collect();
-    q.extend([("profile", mode), ("locale", "en"), ("instructions", "true"), ("points_encoded", "true")]);
+    q.extend([("profile", mode), ("locale", "en"), ("instructions", "true"), ("points_encoded", "false")]);
     // Only car has the fast-routing preparation; walking and cycling search the plain graph.
     if mode != "car" {
         q.push(("ch.disable", "true"));
     }
     let v = get_json(&format!("{base}/route"), &q)?;
     let path = v["paths"].as_array().and_then(|p| p.first()).ok_or("GraphHopper found no route")?;
-    let km = path["distance"].as_f64().unwrap_or(0.0) / 1000.0;
-    let ms = path["time"].as_u64().unwrap_or(0);
+    let steps = path["instructions"].as_array().into_iter().flatten().map(|s| {
+        (s["text"].as_str().unwrap_or("").to_string(), s["distance"].as_f64().unwrap_or(0.0) / 1000.0)
+    });
+    Ok(Plan {
+        km: path["distance"].as_f64().unwrap_or(0.0) / 1000.0,
+        ms: path["time"].as_u64().unwrap_or(0),
+        steps: steps.collect(),
+        line: path["points"]["coordinates"].as_array().cloned().unwrap_or_default(),
+        stops,
+    })
+}
 
-    let how = match mode {
-        "foot" => "on foot",
-        "bike" => "by bike",
-        _ => "by car",
-    };
-    let mut out = format!("Route {how}: {}, about {} (no traffic).\n", km_mi(km), hours_min(ms));
-    for (i, (_, matched)) in stops.iter().enumerate() {
-        let label = if i == 0 { "From" } else if i == stops.len() - 1 { "To" } else { "Via" };
+/// The stops named by from, via and to.
+fn route_names(args: &Value) -> Res<Vec<String>> {
+    let mut names = vec![args["from"].as_str().ok_or("route needs from")?.to_string()];
+    names.extend(args["via"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)));
+    names.push(args["to"].as_str().ok_or("route needs to")?.to_string());
+    Ok(names)
+}
+
+fn route(base: &str, photon: Option<&str>, args: &Value, ui: &dyn Ui) -> Res<String> {
+    let mode = args["mode"].as_str().unwrap_or("car");
+    check_mode(mode)?;
+    let names = route_names(args)?;
+    ui.show(Ev::ToolCall(format!("route ({mode}): {}", names.join(" → "))));
+    let p = plan(base, photon, &names, mode)?;
+
+    let mut out = format!("Route {}: {}, about {} (no traffic).\n", how(mode), km_mi(p.km), hours_min(p.ms));
+    for (i, (_, matched)) in p.stops.iter().enumerate() {
+        let label = if i == 0 { "From" } else if i == p.stops.len() - 1 { "To" } else { "Via" };
         out.push_str(&format!("{label}: {matched}\n"));
     }
-    let steps = path["instructions"].as_array().cloned().unwrap_or_default();
     out.push_str("Steps:\n");
-    for (i, s) in steps.iter().enumerate().take(MAX_STEPS) {
-        let text = s["text"].as_str().unwrap_or("");
-        let d = s["distance"].as_f64().unwrap_or(0.0) / 1000.0;
-        if d > 0.0 { out.push_str(&format!("{}. {text}, {}\n", i + 1, km_mi(d))) } else { out.push_str(&format!("{}. {text}\n", i + 1)) }
+    for (i, (text, d)) in p.steps.iter().enumerate().take(MAX_STEPS) {
+        if *d > 0.0 { out.push_str(&format!("{}. {text}, {}\n", i + 1, km_mi(*d))) } else { out.push_str(&format!("{}. {text}\n", i + 1)) }
     }
-    if steps.len() > MAX_STEPS {
-        let rest: f64 = steps[MAX_STEPS..].iter().filter_map(|s| s["distance"].as_f64()).sum::<f64>() / 1000.0;
-        out.push_str(&format!("... {} more steps over the last {}, to the destination.\n", steps.len() - MAX_STEPS, km_mi(rest)));
+    if p.steps.len() > MAX_STEPS {
+        let rest: f64 = p.steps[MAX_STEPS..].iter().map(|(_, d)| d).sum();
+        out.push_str(&format!("... {} more steps over the last {}, to the destination.\n", p.steps.len() - MAX_STEPS, km_mi(rest)));
     }
     Ok(out.trim_end().to_string())
+}
+
+// ------------------------------------------------------------------ map
+
+/// Places on one map, so markers stay readable.
+const MAX_MAP_PLACES: usize = 25;
+
+/// Saves a view of places (and a route through them) to mapserve and opens it in the browser.
+fn show_map(base: &str, graphhopper: Option<&str>, photon: Option<&str>, args: &Value, ui: &dyn Ui) -> Res<String> {
+    let names: Vec<String> = match &args["places"] {
+        Value::Array(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Value::String(s) => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        return Err("map needs places: a list of place names, addresses or lat,lon".into());
+    }
+    if names.len() > MAX_MAP_PLACES {
+        return Err(format!("at most {MAX_MAP_PLACES} places on one map, not {}", names.len()).into());
+    }
+    let routed = args["route"].as_bool().unwrap_or(false);
+    let mode = args["mode"].as_str().unwrap_or("car");
+    check_mode(mode)?;
+    ui.show(Ev::ToolCall(format!("map{}: {}", if routed { format!(" with route ({mode})") } else { String::new() }, names.join(", "))));
+
+    let (stops, summary, steps, line) = if routed {
+        let gh = graphhopper.ok_or("route needs the GraphHopper server, which is not running")?;
+        if names.len() < 2 {
+            return Err("a route needs at least two places".into());
+        }
+        let p = plan(gh, photon, &names, mode)?;
+        let summary = format!("{} {}, about {} (no traffic)", km_mi(p.km), how(mode), hours_min(p.ms));
+        let steps: Vec<String> =
+            p.steps.iter().map(|(t, d)| if *d > 0.0 { format!("{t}, {}", km_mi(*d)) } else { t.clone() }).collect();
+        (p.stops, Some(summary), steps, p.line)
+    } else {
+        let stops: Vec<((f64, f64), String)> = names.iter().map(|n| locate(photon, n)).collect::<Res<_>>()?;
+        (stops, None, Vec::new(), Vec::new())
+    };
+
+    let mut features = Vec::new();
+    if line.len() > 1 {
+        features.push(json!({"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": line}}));
+    }
+    for (i, (((lat, lon), matched), given)) in stops.iter().zip(&names).enumerate() {
+        features.push(json!({"type": "Feature",
+            "properties": {"label": (i + 1).to_string(), "name": given, "description": matched},
+            "geometry": {"type": "Point", "coordinates": [lon, lat]}}));
+    }
+    let title = args["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| {
+        if routed { names.join(" → ") } else { names.join(", ") }
+    });
+    let view = json!({"title": title, "summary": summary, "steps": steps,
+                      "features": {"type": "FeatureCollection", "features": features}});
+
+    let mut resp = agent(Duration::from_secs(30))
+        .post(&format!("{base}/views"))
+        .header("Content-Type", "application/json")
+        .send(view.to_string())
+        .map_err(|e| format!("could not reach the map server at {base}: {e}"))?;
+    let body = resp.body_mut().read_to_string()?;
+    let saved: Value = serde_json::from_str(&body).map_err(|_| format!("the map server answered: {}", preview(&body)))?;
+    let id = saved["id"].as_str().ok_or_else(|| format!("the map server answered: {}", preview(&body)))?;
+    let url = format!("{base}/?view={id}");
+
+    let opened = if std::env::var_os("HARNESS_NO_BROWSER").is_some() {
+        format!("Saved the map (not opened: HARNESS_NO_BROWSER is set): {url}")
+    } else {
+        match open_in_browser(&url) {
+            Ok(()) => format!("Opened the map in the browser: {url}"),
+            Err(e) => format!("Saved the map, but could not open a browser ({e}); the user can open {url}"),
+        }
+    };
+    let mut out = vec![opened];
+    out.extend(summary);
+    for (i, (_, matched)) in stops.iter().enumerate() {
+        out.push(format!("{}. {matched}", i + 1));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Opens a URL in the default browser.
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    // url.dll opens it directly, so cmd never parses the URL.
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.spawn().map(|_| ())
 }
 
 #[cfg(test)]
@@ -540,8 +698,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_servers() {
+        // SAFETY: set before any other thread reads the environment.
+        unsafe { std::env::set_var("HARNESS_NO_BROWSER", "1") };
         let s = detect();
-        println!("{:?} {:?} {:?}", s.wiki, s.photon, s.graphhopper);
+        println!("{:?} {:?} {:?} {:?}", s.wiki, s.photon, s.graphhopper, s.map);
         for (tool, args) in [
             ("wiki", json!({"query": "lake champlain"})),
             ("wiki", json!({"title": "Lake Champlain"})),
@@ -557,6 +717,8 @@ mod tests {
             ("places", json!({"at": "44.4759,-73.2121"})),
             ("route", json!({"from": "Burlington, Vermont", "to": "Montreal, Quebec"})),
             ("route", json!({"from": "44.4759,-73.2121", "to": "Church Street Marketplace, Burlington", "mode": "foot"})),
+            ("map", json!({"places": ["Burlington, Vermont", "Montreal, Quebec"], "route": true})),
+            ("map", json!({"places": ["Space Needle, Seattle", "Pike Place Market, Seattle"], "title": "Seattle sights"})),
         ] {
             let out = match run(tool, &args, &Quiet) {
                 Some(Ok(text)) => text,

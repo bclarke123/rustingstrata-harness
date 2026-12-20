@@ -69,7 +69,7 @@ The agent's tools:
 
 ### Offline data
 
-Three more tools are offered when their server answers at startup (the banner lists them). Start the servers with
+Four more tools are offered when their server answers at startup (the banner lists them). Start the servers with
 `D:\offline-data\start-offline.ps1`, stop them with `-Stop`.
 
 | Tool | Server | Description |
@@ -77,6 +77,7 @@ Three more tools are offered when their server answers at startup (the banner li
 | `wiki` | kiwix-serve, `HARNESS_KIWIX` (default `http://127.0.0.1:8090`) | Search and read an offline Wikipedia |
 | `places` | Photon, `HARNESS_PHOTON` (default `http://127.0.0.1:2322`) | Places and addresses from OpenStreetMap; nearby search; the address at a point |
 | `route` | GraphHopper, `HARNESS_GRAPHHOPPER` (default `http://127.0.0.1:8989`) | Directions by car, on foot or by bike |
+| `map` | mapserve (`../mapserve`), `HARNESS_MAP` (default `http://127.0.0.1:8070`) | Shows places, and a route through them, on an offline map in the browser; `HARNESS_NO_BROWSER` saves without opening it |
 
 ## Conversation management
 
