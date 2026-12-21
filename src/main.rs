@@ -18,7 +18,7 @@ mod tui;
 use agent::{Config, Shared};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -27,7 +27,9 @@ const USAGE: &str = "usage: harness [--cwd DIR] [--url URL] [--model NAME] [--th
 
   --cwd DIR     folder to work in (default: the current folder)
   --url URL     server base URL (default: http://127.0.0.1:8080/v1)
-  --think [N]   turn the model's reasoning on, at most N tokens per reply (default 2048; 0 = no limit; on by default)
+  --think [N|LEVEL]
+                turn the model's reasoning on, at most N tokens per reply (default 2048; 0 = no limit; on by default),
+                or at LEVEL: low, medium, high or xhigh (Muse Glimmer)
   --yolo        run commands and file changes without asking
   --plain       line-based mode instead of the full-screen UI (automatic when input is piped)
   --no-serve    do not start RustingStrata if the server is not running
@@ -42,6 +44,7 @@ struct Opts {
     cfg: Config,
     think: bool,
     think_budget: u64,
+    effort: String,
     preserve: bool,
     yolo: bool,
     plain: bool,
@@ -67,6 +70,7 @@ fn main() {
     let shared = Arc::new(Shared {
         think: AtomicBool::new(opts.think),
         think_budget: AtomicU64::new(opts.think_budget),
+        effort: Mutex::new(opts.effort.clone()),
         preserve: AtomicBool::new(opts.preserve),
         yolo: AtomicBool::new(opts.yolo),
         cancel: AtomicBool::new(false),
@@ -97,6 +101,7 @@ fn parse_args() -> Res<Opts> {
         },
         think: true,
         think_budget: agent::DEFAULT_THINK_BUDGET,
+        effort: String::new(),
         preserve: true,
         yolo: false,
         plain: false,
@@ -113,12 +118,14 @@ fn parse_args() -> Res<Opts> {
             check = Some(args.next_if(|s| !s.starts_with("--")));
             continue;
         }
-        // --think takes an optional number.
+        // --think takes an optional number or level.
         if a == "--think" {
             opts.think = true;
             if let Some(n) = args.peek().and_then(|s| s.parse().ok()) {
                 opts.think_budget = n;
                 args.next();
+            } else if let Some(level) = args.next_if(|s| agent::EFFORTS.contains(&s.as_str())) {
+                opts.effort = if level == "auto" { String::new() } else { level };
             }
             continue;
         }

@@ -33,7 +33,7 @@ const REASONING_TAIL: usize = 3;
 const HELP: &str = "Enter sends (also while it works: the model sees it after its current step) · Shift+Enter adds a newline
 Up/Down recall · PgUp/PgDn scroll · Ctrl+End jumps to the bottom · Ctrl+R shows or folds reasoning
 Esc cancels the current reply · Ctrl+C cancels, or quits when idle
-/think toggles reasoning · /think N caps it at N tokens per reply (0 = no cap) · /yolo auto-approve on/off
+/think toggles reasoning (or /think on|off) · /think N caps it at N tokens per reply (0 = no cap) · /think low|medium|high|xhigh sets its level · /yolo auto-approve on/off
 /preserve toggles sending earlier reasoning back to the model
 /reset new conversation · /compact summarise to free context · /help · /quit";
 
@@ -611,11 +611,15 @@ impl App<'_> {
             _ => dim,
         };
         spans.push(Span::styled(format!(" ctx {}/{} ({pct}%)", kilo(self.ctx_used), kilo(max)), ctx_style));
-        let think = match (self.shared.think.load(Relaxed), self.shared.think_budget.load(Relaxed)) {
+        let mut think = match (self.shared.think.load(Relaxed), self.shared.think_budget.load(Relaxed)) {
             (false, _) => "off".to_string(),
             (true, 0) => "∞".to_string(),
             (true, n) => kilo(n),
         };
+        let effort = self.shared.effort.lock().unwrap().clone();
+        if self.shared.think.load(Relaxed) && !effort.is_empty() {
+            think = format!("{effort} {think}");
+        }
         spans.push(Span::styled(
             format!(" · think {think} · yolo {}", on_off(self.shared.yolo.load(Relaxed))),
             dim,

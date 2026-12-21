@@ -39,7 +39,7 @@ If RustingStrata isn't already running, harness starts it automatically. With `-
 | `--cwd DIR` | Working directory (default: current folder) |
 | `--url URL` | Server URL (default: `http://127.0.0.1:8080/v1`) |
 | `--model NAME` | Model name to send to the server |
-| `--think [N]` | Enable reasoning mode, cap at N tokens (default 2048; `0` = no cap) |
+| `--think [N\|LEVEL]` | Enable reasoning mode, cap at N tokens (default 2048; `0` = no cap), or set its level: `low`, `medium`, `high`, `xhigh` (Muse Glimmer). In the session: `/think`, `/think on\|off`, `/think N`, `/think LEVEL` |
 | `--yolo` | Auto-approve all commands and file changes |
 | `--plain` | Line-based mode (also automatic when stdin/stdout are not terminals) |
 | `--no-serve` | Don't start RustingStrata if it's not running |

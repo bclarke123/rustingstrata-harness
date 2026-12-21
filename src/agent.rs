@@ -92,6 +92,9 @@ pub struct Shared {
     pub think: AtomicBool,
     /// Most reasoning tokens per reply; the server then ends the thinking. 0 means no limit.
     pub think_budget: AtomicU64,
+    /// How hard to think, sent as reasoning_effort while thinking is on (Muse Glimmer: low, medium, high, xhigh).
+    /// Empty leaves it to the server.
+    pub effort: Mutex<String>,
     /// Send each reply's reasoning back with it (Qwen3.6's "preserve thinking").
     pub preserve: AtomicBool,
     pub yolo: AtomicBool,
@@ -100,20 +103,35 @@ pub struct Shared {
 
 pub const DEFAULT_THINK_BUDGET: u64 = 2048;
 
-/// Applies "/think" (toggle) or "/think N" (on, at most N reasoning tokens; 0 = no limit).
+/// Reasoning levels for "/think LEVEL", as Muse Glimmer names them; "auto" leaves the level to the server.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "auto"];
+
+/// Applies "/think" (toggle), "/think on|off", "/think N" (on, at most N reasoning tokens; 0 = no limit) or "/think LEVEL"
+/// (on, at that level).
 pub fn set_think(shared: &Shared, arg: Option<&str>) -> Result<String, String> {
     match arg {
         None => shared.think.store(!shared.think.load(Relaxed), Relaxed),
+        Some(on @ ("on" | "off")) => shared.think.store(on == "on", Relaxed),
+        Some(level) if EFFORTS.contains(&level) => {
+            *shared.effort.lock().unwrap() = if level == "auto" { String::new() } else { level.to_string() };
+            shared.think.store(true, Relaxed);
+        }
         Some(n) => {
-            let n: u64 = n.parse().map_err(|_| format!("/think takes a number of tokens, not '{n}'"))?;
+            let n: u64 = n
+                .parse()
+                .map_err(|_| format!("/think takes a number of tokens or a level ({}), or on/off, not '{n}'", EFFORTS.join(", ")))?;
             shared.think_budget.store(n, Relaxed);
             shared.think.store(true, Relaxed);
         }
     }
-    Ok(match (shared.think.load(Relaxed), shared.think_budget.load(Relaxed)) {
-        (false, _) => "reasoning off".into(),
-        (true, 0) => "reasoning on, no limit".into(),
-        (true, n) => format!("reasoning on, up to {n} tokens per reply"),
+    if !shared.think.load(Relaxed) {
+        return Ok("reasoning off".into());
+    }
+    let effort = shared.effort.lock().unwrap().clone();
+    let level = if effort.is_empty() { String::new() } else { format!(", level {effort}") };
+    Ok(match shared.think_budget.load(Relaxed) {
+        0 => format!("reasoning on{level}, no limit"),
+        n => format!("reasoning on{level}, up to {n} tokens per reply"),
     })
 }
 
@@ -930,10 +948,16 @@ impl Agent {
             // its strongest; a zero budget on llama-server ends its thinking before it starts.
             body["reasoning_effort"] = json!("none");
             body["thinking_budget_tokens"] = json!(0);
-        } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
-            // RustingStrata reads thinking_budget, llama.cpp's llama-server thinking_budget_tokens.
-            body["thinking_budget"] = json!(budget);
-            body["thinking_budget_tokens"] = json!(budget);
+        } else {
+            let effort = self.shared.effort.lock().unwrap().clone();
+            if !effort.is_empty() {
+                body["reasoning_effort"] = json!(effort);
+            }
+            if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
+                // RustingStrata reads thinking_budget, llama.cpp's llama-server thinking_budget_tokens.
+                body["thinking_budget"] = json!(budget);
+                body["thinking_budget_tokens"] = json!(budget);
+            }
         }
         let resp = self.cfg.post("/chat/completions").send(body.to_string())?;
 
@@ -1173,6 +1197,25 @@ fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn think_takes_a_budget_or_a_level() {
+        let shared = Shared {
+            think: AtomicBool::new(false),
+            think_budget: AtomicU64::new(DEFAULT_THINK_BUDGET),
+            effort: Mutex::new(String::new()),
+            preserve: AtomicBool::new(true),
+            yolo: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        };
+        assert_eq!(set_think(&shared, Some("low")).unwrap(), "reasoning on, level low, up to 2048 tokens per reply");
+        assert_eq!(set_think(&shared, Some("0")).unwrap(), "reasoning on, level low, no limit");
+        assert_eq!(set_think(&shared, None).unwrap(), "reasoning off");
+        assert_eq!(set_think(&shared, Some("on")).unwrap(), "reasoning on, level low, no limit");
+        assert_eq!(set_think(&shared, Some("off")).unwrap(), "reasoning off");
+        assert_eq!(set_think(&shared, Some("auto")).unwrap(), "reasoning on, no limit");
+        assert!(set_think(&shared, Some("max")).unwrap_err().contains("low, medium, high, xhigh"));
+    }
 
     #[test]
     fn malformed_call_note_names_the_problem() {
