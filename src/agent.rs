@@ -927,7 +927,9 @@ impl Agent {
         if !self.shared.think.load(Relaxed) {
             body["reasoning_effort"] = json!("none");
         } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
+            // RustingStrata reads thinking_budget, llama.cpp's llama-server thinking_budget_tokens.
             body["thinking_budget"] = json!(budget);
+            body["thinking_budget_tokens"] = json!(budget);
         }
         let resp = self.cfg.post("/chat/completions").send(body.to_string())?;
 

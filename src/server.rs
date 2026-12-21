@@ -56,7 +56,14 @@ pub fn info(url: &str, key: Option<&str>) -> ServerInfo {
         .ok()
         .and_then(|v| v["data"][0]["id"].as_str().map(String::from))
         .unwrap_or_else(|| "local model".into());
-    let max_ctx = health(url, key).ok().and_then(|h| h["max_context"].as_u64()).unwrap_or(0);
+    // RustingStrata reports its window in /health; llama.cpp's llama-server in /props.
+    let max_ctx = health(url, key)
+        .ok()
+        .and_then(|h| h["max_context"].as_u64())
+        .or_else(|| {
+            get_json(&format!("{}/props", base(url)), key).ok().and_then(|p| p["default_generation_settings"]["n_ctx"].as_u64())
+        })
+        .unwrap_or(0);
     ServerInfo { model, max_ctx, gpu: gpu_name() }
 }
 
