@@ -747,6 +747,7 @@ impl Agent {
             "messages": request,
             "max_tokens": SUMMARY_TOKENS,
             "reasoning_effort": "none",
+            "thinking_budget_tokens": 0,
         });
         let resp = self.cfg.post("/chat/completions").send(body.to_string())?;
         let v: Value = serde_json::from_str(&resp.into_body().read_to_string()?)?;
@@ -925,7 +926,10 @@ impl Agent {
         body["presence_penalty"] = json!(0.0);
         body["chat_template_kwargs"] = json!({"preserve_thinking": self.shared.preserve.load(Relaxed)});
         if !self.shared.think.load(Relaxed) {
+            // Qwen turns thinking off with reasoning_effort "none". Muse Glimmer has no off level and falls back to
+            // its strongest; a zero budget on llama-server ends its thinking before it starts.
             body["reasoning_effort"] = json!("none");
+            body["thinking_budget_tokens"] = json!(0);
         } else if let budget @ 1.. = self.shared.think_budget.load(Relaxed) {
             // RustingStrata reads thinking_budget, llama.cpp's llama-server thinking_budget_tokens.
             body["thinking_budget"] = json!(budget);
