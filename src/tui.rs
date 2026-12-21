@@ -80,6 +80,8 @@ struct App<'a> {
     scroll_back: usize,
     page: usize,
     state: State,
+    /// Origin of the pending approval: "" = main agent, else the subagent id it bubbled up from.
+    approval_origin: String,
     busy_since: Instant,
     ctx_used: u64,
     rate: Option<f64>,
@@ -132,6 +134,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         scroll_back: 0,
         page: 10,
         state: State::Idle,
+        approval_origin: String::new(),
         busy_since: Instant::now(),
         ctx_used: 0,
         rate: None,
@@ -254,7 +257,13 @@ impl App<'_> {
                     self.rate = Some(generated as f64 / secs);
                 }
             }
-            Ev::NeedApproval => self.state = State::Approval,
+            Ev::NeedApproval(origin) => {
+                self.approval_origin = origin.clone();
+                if !origin.is_empty() {
+                    self.push(Kind::Warn, format!("subagent {origin} wants approval"));
+                }
+                self.state = State::Approval;
+            }
             Ev::TurnDone => self.state = State::Idle,
             Ev::Todo(text) => {
                 let done = text.lines().filter(|l| l.starts_with("[x]")).count();
@@ -458,7 +467,7 @@ impl App<'_> {
     }
 
     fn answer(&mut self, answer: Option<String>, note: &str) {
-        let _ = self.tx.send(ToAgent::Answer(answer));
+        let _ = self.tx.send(ToAgent::Answer(std::mem::take(&mut self.approval_origin), answer));
         if !note.is_empty() {
             self.push(Kind::Info, note.into());
         }

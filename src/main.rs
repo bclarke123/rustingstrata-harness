@@ -74,6 +74,8 @@ fn main() {
         preserve: AtomicBool::new(opts.preserve),
         yolo: AtomicBool::new(opts.yolo),
         cancel: AtomicBool::new(false),
+        ev: Mutex::new(None),
+        pending: Mutex::new(std::collections::HashMap::new()),
     });
     let (tx, rx) = agent::spawn(opts.cfg.clone(), info.clone(), shared.clone());
 

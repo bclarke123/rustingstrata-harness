@@ -105,11 +105,12 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                 Ev::Usage { prompt, generated, secs } => {
                     out.line(DIM, &format!("[context {prompt} tok · generated {generated} tok in {secs:.1}s]"))
                 }
-                Ev::NeedApproval => {
+                Ev::NeedApproval(origin) => {
                     if out.mid_line {
                         println!();
                     }
-                    print!("allow? [y]es / [a]lways / [n]o, or type what to do instead: ");
+                    let who = if origin.is_empty() { String::new() } else { format!("subagent {origin}: ") };
+                    print!("{who}allow? [y]es / [a]lways / [n]o, or type what to do instead: ");
                     io::stdout().flush().ok();
                     out.mid_line = false;
                     let answer = match read_line() {
@@ -124,7 +125,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                             _ => Some(decline_with(&a)),
                         },
                     };
-                    let _ = tx.send(ToAgent::Answer(answer));
+                    let _ = tx.send(ToAgent::Answer(origin, answer));
                 }
                 Ev::TurnDone => {
                     if out.mid_line {
