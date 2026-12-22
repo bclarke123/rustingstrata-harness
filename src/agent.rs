@@ -102,22 +102,31 @@ pub struct Shared {
     /// Frontend event channel, set once in `spawn`. Any agent thread (main or subagent) can
     /// bubble an approval request straight to the user through it.
     pub ev: Mutex<Option<Sender<Ev>>>,
-    /// Approval requests waiting for an answer: origin ("" = main agent, else subagent id) → reply channel.
-    pub pending: Mutex<HashMap<String, Sender<Option<String>>>>,
+    /// Approval requests waiting for an answer, keyed by a unique request id (not origin: two
+    /// approvals from the same agent/subagent can be pending at once).
+    pub pending: Mutex<HashMap<String, (String, Sender<Option<String>>)> >,
+    /// Next approval request id.
+    pub next_id: AtomicU64,
+    /// Per-subagent kill flags, keyed by subagent id. Separate from `cancel`, which is the user's
+    /// cancel for the main agent's turn; killing one subagent must not cancel the parent.
+    pub sub_cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Shared {
     /// Asks the user to approve an action. Auto-approves under `--yolo`; otherwise registers a
     /// pending request, sends `Ev::NeedApproval`, and blocks until the frontend answers via
-    /// `resolve`. `None` allows, `Some(text)` is the refusal the model sees.
+    /// `resolve`. The frontend answers through `Shared` directly, not the agent's inbox, so a
+    /// blocked main agent (waiting inside `run_turn`) cannot starve its own approval.
+    /// `None` allows, `Some(text)` is the refusal the model sees.
     pub fn request_approval(&self, origin: &str) -> Option<String> {
         if self.yolo.load(Relaxed) {
             return None;
         }
+        let id = self.next_id.fetch_add(1, Relaxed).to_string();
         let (tx, rx) = channel::<Option<String>>();
-        self.pending.lock().unwrap().insert(origin.to_string(), tx);
+        self.pending.lock().unwrap().insert(id.clone(), (origin.to_string(), tx));
         if let Some(ev) = self.ev.lock().unwrap().as_ref() {
-            let _ = ev.send(Ev::NeedApproval(origin.to_string()));
+            let _ = ev.send(Ev::NeedApproval { origin: origin.to_string(), id });
         }
         match rx.recv() {
             Ok(a) => a,
@@ -125,10 +134,25 @@ impl Shared {
         }
     }
 
-    /// Delivers a frontend answer to the request waiting under `origin`. Returns false if none is waiting.
-    pub fn resolve(&self, origin: &str, answer: Option<String>) -> bool {
-        let Some(tx) = self.pending.lock().unwrap().remove(origin) else { return false };
+    /// Delivers a frontend answer to the request waiting under `id`. Returns false if none is waiting.
+    pub fn resolve(&self, id: &str, answer: Option<String>) -> bool {
+        let Some((_, tx)) = self.pending.lock().unwrap().remove(id) else { return false };
         tx.send(answer).is_ok()
+    }
+
+    /// Flags a subagent for killing and declines any of its pending approvals, so a subagent
+    /// blocked waiting for approval wakes up instead of hanging.
+    pub fn kill_subagent(&self, id: &str) {
+        if let Some(flag) = self.sub_cancel.lock().unwrap().get(id) {
+            flag.store(true, Relaxed);
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let stale: Vec<String> = pending.iter().filter(|(_, (origin, _))| origin == &id).map(|(k, _)| k.clone()).collect();
+        for k in stale {
+            if let Some((_, tx)) = pending.remove(&k) {
+                let _ = tx.send(Some(DECLINED.into()));
+            }
+        }
     }
 }
 
@@ -171,9 +195,6 @@ pub enum ToAgent {
     User(String),
     Reset,
     Compact,
-    /// The answer to `Ev::NeedApproval`: origin ("" = main agent, else subagent id), then `None` allows,
-    /// `Some(text)` is the refusal the model sees.
-    Answer(String, Option<String>),
     /// Spawn a subagent with the given id and task.
     SubagentSpawn(String, String),
     /// Send a message to a subagent by id.
@@ -197,7 +218,7 @@ pub enum Ev {
     Warn(String),
     Error(String),
     Usage { prompt: u64, generated: u64, secs: f64 },
-    NeedApproval(String),
+    NeedApproval { origin: String, id: String },
     TurnDone,
     /// The model's plan changed: one line per step, "[x] done", "[>] active", "[ ] pending".
     Todo(String),
@@ -267,9 +288,6 @@ pub fn spawn(cfg: Config, info: ServerInfo, shared: Arc<Shared>) -> (Sender<ToAg
                     agent.known_tokens = 0;
                     agent.known_len = 0;
                 }
-                ToAgent::Answer(origin, answer) => {
-                    agent.shared.resolve(&origin, answer);
-                }
                 ToAgent::SubagentSpawn(id, task) => {
                     if let Err(e) = agent.spawn_subagent(id, task) {
                         agent.send(Ev::Error(e.to_string()));
@@ -329,15 +347,11 @@ impl Agent {
     }
 
     /// Moves user messages waiting in the channel into `queued`. The UI sends Reset and Compact only
-    /// when idle, and an Answer with no approval pending has nothing to answer, so those are dropped.
+    /// when idle; approval answers go through `Shared::resolve` directly, not this inbox.
     fn collect_queued(&self) {
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                ToAgent::User(text) => self.queued.borrow_mut().push(text),
-                ToAgent::Answer(origin, answer) => {
-                    self.shared.resolve(&origin, answer);
-                }
-                _ => {}
+            if let ToAgent::User(text) = msg {
+                self.queued.borrow_mut().push(text);
             }
         }
     }
@@ -380,6 +394,9 @@ impl Agent {
         // Clone config for the subagent. The subagent gets its own agent thread.
         let sub_cfg = self.cfg.clone();
         let sub_info = self.info.clone();
+        // This subagent's own kill flag: killing it must not cancel the parent's turn.
+        let sub_cancel = Arc::new(AtomicBool::new(false));
+        self.shared.sub_cancel.lock().unwrap().insert(id.clone(), Arc::clone(&sub_cancel));
         let sub_shared = Arc::clone(&self.shared);
 
         // The subagent's system prompt includes its id so it knows it's a subagent.
@@ -417,12 +434,16 @@ impl Agent {
                             }
                         }
                         Ev::Diff { old, new } => {
+                            // Forward once, here, and drop the Ev::Diff copy below: the subagent
+                            // channel has two drainers (listener thread and collect_subagent_messages),
+                            // so forwarding both would show the diff twice.
                             if let Some(front) = self.shared.ev.lock().unwrap().as_ref() {
                                 let mut text = String::new();
                                 for l in old.lines() { text.push_str(&format!("- {l}\n")); }
                                 for l in new.lines() { text.push_str(&format!("+ {l}\n")); }
                                 let _ = front.send(Ev::SubagentMessage { id: self.id.clone(), text: text.trim_end().to_string() });
                             }
+                            return;
                         }
                         _ => {}
                     }
@@ -443,7 +464,7 @@ impl Agent {
                 let mut _changed = false;
 
                 for _round in 0..MAX_ROUNDS {
-                    if sub_shared.cancel.load(Relaxed) {
+                    if sub_cancel.load(Relaxed) || sub_shared.cancel.load(Relaxed) {
                         let _ = ui.to_sub.send("[killed]".to_string());
                         return;
                     }
@@ -562,7 +583,7 @@ impl Agent {
                     }
 
                     for (call_id, call_name, call_args) in reply_calls {
-                        if sub_shared.cancel.load(Relaxed) {
+                        if sub_cancel.load(Relaxed) || sub_shared.cancel.load(Relaxed) {
                             let _ = ui.to_sub.send("[killed]".to_string());
                             return;
                         }
@@ -643,11 +664,9 @@ impl Agent {
 
     /// Kill a subagent by id.
     fn subagent_kill(&self, id: &str) -> Res<String> {
-        // Use interior mutability via the RefCell.
         let mut senders = self.subagents.borrow_mut();
         if senders.remove(id).is_some() {
-            self.shared.cancel.store(true, Relaxed);
-            self.shared.cancel.store(false, Relaxed);
+            self.shared.kill_subagent(id);
             self.send(Ev::SubagentKilled(id.to_string()));
             Ok(format!("Subagent {id} killed."))
         } else {
@@ -1260,6 +1279,8 @@ mod tests {
             cancel: AtomicBool::new(false),
             ev: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            sub_cancel: Mutex::new(HashMap::new()),
         };
         assert_eq!(set_think(&shared, Some("low")).unwrap(), "reasoning on, level low, up to 2048 tokens per reply");
         assert_eq!(set_think(&shared, Some("0")).unwrap(), "reasoning on, level low, no limit");
@@ -1279,42 +1300,62 @@ mod tests {
         assert!(malformed_call_note(no_end).contains("does not end with </function>"));
     }
 
-    #[test]
-    fn approval_broker_yolo_resolve_and_decline() {
-        let shared = Shared {
+    fn make_shared(yolo: bool) -> Shared {
+        Shared {
             think: AtomicBool::new(false),
             think_budget: AtomicU64::new(DEFAULT_THINK_BUDGET),
             effort: Mutex::new(String::new()),
             preserve: AtomicBool::new(true),
-            yolo: AtomicBool::new(true),
+            yolo: AtomicBool::new(yolo),
             cancel: AtomicBool::new(false),
             ev: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
-        };
+            next_id: AtomicU64::new(0),
+            sub_cancel: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn approval_broker_yolo_resolve_and_decline() {
+        let shared = make_shared(true);
         assert_eq!(shared.request_approval("sub1"), None, "yolo auto-approves");
-        shared.yolo.store(false, Relaxed);
-        // A subagent's request bubbles up; only its origin's answer releases it.
+        let shared = Arc::new(make_shared(false));
         let (ev_tx, ev_rx) = channel::<Ev>();
         *shared.ev.lock().unwrap() = Some(ev_tx);
-        let shared2 = Arc::new(shared);
-        let s = Arc::clone(&shared2);
-        let h = thread::spawn(move || s.request_approval("sub1"));
-        assert!(matches!(ev_rx.recv().unwrap(), Ev::NeedApproval(o) if o == "sub1"));
-        assert!(!shared2.resolve("", None), "main-agent answer must not release a subagent request");
-        assert!(shared2.resolve("sub1", Some("nope".into())));
-        assert_eq!(h.join().unwrap(), Some("nope".into()));
-        // No ev channel / dropped reply: decline rather than hang.
-        let shared3 = Shared {
-            think: AtomicBool::new(false), think_budget: AtomicU64::new(1),
-            effort: Mutex::new(String::new()), preserve: AtomicBool::new(true),
-            yolo: AtomicBool::new(false), cancel: AtomicBool::new(false),
-            ev: Mutex::new(None), pending: Mutex::new(HashMap::new()),
-        };
-        let (tx, _rx) = channel::<Option<String>>();
-        shared3.pending.lock().unwrap().insert("x".into(), tx);
-        // Simulate the frontend dropping the pending sender by resolving with a closed channel:
-        // request_approval with a live registration is covered above; here check resolve on unknown origin.
-        assert!(!shared3.resolve("unknown", None));
+        // Two approvals from the same origin at once must not overwrite each other.
+        let s1 = Arc::clone(&shared);
+        let h1 = thread::spawn(move || s1.request_approval("sub1"));
+        let s2 = Arc::clone(&shared);
+        let h2 = thread::spawn(move || s2.request_approval("sub1"));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            match ev_rx.recv().unwrap() {
+                Ev::NeedApproval { origin, id } => { assert_eq!(origin, "sub1"); ids.push(id); }
+                _ => panic!("expected NeedApproval"),
+            }
+        }
+        assert_ne!(ids[0], ids[1], "concurrent requests get distinct ids");
+        assert!(!shared.resolve("no-such-id", None));
+        assert!(shared.resolve(&ids[0], Some("nope".into())));
+        assert_eq!(h1.join().unwrap(), Some("nope".into()));
+        assert!(shared.resolve(&ids[1], None), "second request still pending after first answered");
+        assert_eq!(h2.join().unwrap(), None);
+        // Killing a subagent declines its pending approval instead of leaving it hanging.
+        let flag = Arc::new(AtomicBool::new(false));
+        shared.sub_cancel.lock().unwrap().insert("sub1".into(), Arc::clone(&flag));
+        let s3 = Arc::clone(&shared);
+        let h3 = thread::spawn(move || s3.request_approval("sub1"));
+        let Ev::NeedApproval { id, .. } = ev_rx.recv().unwrap() else { panic!("expected NeedApproval") };
+        let _ = id;
+        shared.kill_subagent("sub1");
+        assert!(flag.load(Relaxed));
+        assert_eq!(h3.join().unwrap(), Some(DECLINED.into()));
+        // If the reply sender is dropped (frontend/Shared gone), the waiter declines, not hangs.
+        let s4 = Arc::clone(&shared);
+        let h4 = thread::spawn(move || s4.request_approval("sub1"));
+        let Ev::NeedApproval { id, .. } = ev_rx.recv().unwrap() else { panic!("expected NeedApproval") };
+        drop(shared.pending.lock().unwrap().remove(&id).map(|(_, tx)| tx));
+        assert_eq!(h4.join().unwrap(), Some(DECLINED.into()));
     }
 
     /// A typo in prompt.md, like {modle}, would otherwise reach the model as literal text.

@@ -80,8 +80,11 @@ struct App<'a> {
     scroll_back: usize,
     page: usize,
     state: State,
-    /// Origin of the pending approval: "" = main agent, else the subagent id it bubbled up from.
-    approval_origin: String,
+    /// Approvals waiting for an answer, oldest first: (request id, origin). Several can be
+    /// pending at once (main agent + subagents); answering pops the head, the next becomes current.
+    approvals: Vec<(String, String)>,
+    /// Request id of the approval currently being asked about.
+    approval_id: String,
     busy_since: Instant,
     ctx_used: u64,
     rate: Option<f64>,
@@ -134,7 +137,8 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         scroll_back: 0,
         page: 10,
         state: State::Idle,
-        approval_origin: String::new(),
+        approvals: Vec::new(),
+        approval_id: String::new(),
         busy_since: Instant::now(),
         ctx_used: 0,
         rate: None,
@@ -257,10 +261,13 @@ impl App<'_> {
                     self.rate = Some(generated as f64 / secs);
                 }
             }
-            Ev::NeedApproval(origin) => {
-                self.approval_origin = origin.clone();
+            Ev::NeedApproval { origin, id } => {
                 if !origin.is_empty() {
                     self.push(Kind::Warn, format!("subagent {origin} wants approval"));
+                }
+                self.approvals.push((id, origin));
+                if self.approvals.len() == 1 {
+                    self.approval_id = self.approvals[0].0.clone();
                 }
                 self.state = State::Approval;
             }
@@ -467,11 +474,20 @@ impl App<'_> {
     }
 
     fn answer(&mut self, answer: Option<String>, note: &str) {
-        let _ = self.tx.send(ToAgent::Answer(std::mem::take(&mut self.approval_origin), answer));
+        // Answer through Shared, not the agent inbox: a blocked main agent cannot drain its
+        // inbox until this approval returns.
+        let id = std::mem::take(&mut self.approval_id);
+        self.shared.resolve(&id, answer);
+        self.approvals.remove(0);
+        if let Some(next) = self.approvals.first() {
+            self.approval_id = next.0.clone();
+            self.state = State::Approval;
+        } else {
+            self.state = State::Busy;
+        }
         if !note.is_empty() {
             self.push(Kind::Info, note.into());
         }
-        self.state = State::Busy;
     }
 
     fn cancel(&mut self) {

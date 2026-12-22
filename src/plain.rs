@@ -105,7 +105,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                 Ev::Usage { prompt, generated, secs } => {
                     out.line(DIM, &format!("[context {prompt} tok · generated {generated} tok in {secs:.1}s]"))
                 }
-                Ev::NeedApproval(origin) => {
+                Ev::NeedApproval { origin, id } => {
                     if out.mid_line {
                         println!();
                     }
@@ -125,7 +125,9 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
                             _ => Some(decline_with(&a)),
                         },
                     };
-                    let _ = tx.send(ToAgent::Answer(origin, answer));
+                    // Answer through Shared, not the agent inbox: a blocked main agent
+                    // cannot drain its inbox until this approval returns.
+                    shared.resolve(&id, answer);
                 }
                 Ev::TurnDone => {
                     if out.mid_line {

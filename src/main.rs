@@ -76,6 +76,8 @@ fn main() {
         cancel: AtomicBool::new(false),
         ev: Mutex::new(None),
         pending: Mutex::new(std::collections::HashMap::new()),
+        next_id: std::sync::atomic::AtomicU64::new(0),
+        sub_cancel: Mutex::new(std::collections::HashMap::new()),
     });
     let (tx, rx) = agent::spawn(opts.cfg.clone(), info.clone(), shared.clone());
 
