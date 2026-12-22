@@ -1,7 +1,7 @@
 //! The tools the model can call: their definitions (`specs`) and implementations (`run`).
 
 use crate::Res;
-use crate::agent::{Ev, ToAgent};
+use crate::agent::Ev;
 use crate::edit;
 use crate::shell::Shell;
 use serde_json::{Value, json};
@@ -27,8 +27,6 @@ pub trait Ui {
     fn show(&self, ev: Ev);
     /// `None` means go ahead; `Some(text)` is the refusal to send back to the model.
     fn approve(&self) -> Option<String>;
-    /// Send a message to the agent thread. Returns `Err` if the channel is dead.
-    fn send_to_agent(&self, msg: ToAgent) -> Result<(), String>;
 }
 
 pub fn specs(shell: &Shell) -> Value {
@@ -112,15 +110,17 @@ pub fn specs(shell: &Shell) -> Value {
                                      "required": ["text", "status"]}}}),
           &["items"]),
         f("subagent",
-          "Spawn, send to, check, or kill a subagent. Use command \"spawn\" to create one (with \"task\"); \
-           \"send\" to send it a message (with \"id\" and \"message\"); \"status\" to check if it is still running \
-           (with \"id\"); \"kill\" to terminate it (with \"id\").",
-          json!({"command": {"type": "string", "enum": ["spawn", "send", "status", "kill"],
-                             "description": "Action: spawn, send, status, or kill."},
-                 "id": {"type": "string", "description": "The subagent id (required for send/status/kill)."},
-                 "task": {"type": "string", "description": "The task for a new subagent (required for spawn)."},
-                 "message": {"type": "string", "description": "The message to send (required for send)."}}),
-          &[]),
+          "Hand a self-contained task to a helper agent with its own context window, so a long search or job \
+           doesn't fill yours. \"spawn\" starts one (with \"task\": everything it needs to know) and returns its id \
+           at once; \"wait\" (with \"id\") waits for it and returns its report; \"status\" checks without waiting; \
+           \"send\" gives a finished one a follow-up (with \"id\" and \"message\"), then \"wait\" again; \"kill\" \
+           stops it. Its commands and file changes still need the user's approval.",
+          json!({"command": {"type": "string", "enum": ["spawn", "wait", "status", "send", "kill"]},
+                 "id": {"type": "string", "description": "The subagent's id, from spawn (for wait, status, send, kill)."},
+                 "task": {"type": "string", "description": "The task, for spawn."},
+                 "message": {"type": "string", "description": "The follow-up, for send."},
+                 "timeout": {"type": "integer", "description": "Most seconds to wait (default 600)."}}),
+          &["command"]),
         f("web_fetch",
           "Fetch a URL and return its text content, with HTML turned into plain text. Use for reading \
            documentation, articles, or any web page.",
@@ -401,38 +401,7 @@ pub fn run(cwd: &Path, shell: &Shell, call: &ToolCall, ui: &dyn Ui) -> Res<Strin
             tree(&path, "", depth, &hide, &mut out, &mut count)?;
             Ok(out)
         }
-        "subagent" => {
-            let command = args["command"].as_str().unwrap_or("spawn");
-            match command {
-                "spawn" => {
-                    let task = s("task")?;
-                    let id = format!("s{}", std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-                    ui.show(Ev::Notice(format!("spawning subagent {id} …")));
-                    ui.send_to_agent(ToAgent::SubagentSpawn(id.clone(), task))?;
-                    Ok(format!("Subagent {id} spawned. You can now send it messages with subagent_send, check its status with subagent_status, or kill it with subagent_kill."))
-                }
-                "send" => {
-                    let id = s("id")?;
-                    let message = s("message")?;
-                    ui.show(Ev::Notice(format!("sending to subagent {id} …")));
-                    ui.send_to_agent(ToAgent::SubagentSend(id.clone(), message))?;
-                    Ok(format!("Message sent to subagent {id}"))
-                }
-                "status" => {
-                    let id = s("id")?;
-                    ui.send_to_agent(ToAgent::SubagentSend(id.clone(), "[status]".to_string()))?;
-                    Ok(format!("Subagent {id} status: running (use subagent_kill to terminate)."))
-                }
-                "kill" => {
-                    let id = s("id")?;
-                    ui.show(Ev::Notice(format!("killing subagent {id} …")));
-                    ui.send_to_agent(ToAgent::SubagentKill(id))?;
-                    Ok("Subagent killed.".to_string())
-                }
-                other => Err(format!("unknown subagent command '{other}'").into()),
-            }
-        }
+        "subagent" => Err("the subagent tool is run by the agent itself".into()),
         "web_fetch" => {
             let url = s("url")?;
             let max_len = args["max_length"].as_u64().unwrap_or(30_000) as usize;
@@ -648,9 +617,6 @@ mod tests {
         fn show(&self, _: Ev) {}
         fn approve(&self) -> Option<String> {
             None
-        }
-        fn send_to_agent(&self, _msg: ToAgent) -> Result<(), String> {
-            Err("not implemented in test".into())
         }
     }
 

@@ -689,9 +689,6 @@ mod tests {
         fn approve(&self) -> Option<String> {
             None
         }
-        fn send_to_agent(&self, _: crate::agent::ToAgent) -> Result<(), String> {
-            Ok(())
-        }
     }
 
     /// Against the running servers: cargo test live -- --ignored --nocapture

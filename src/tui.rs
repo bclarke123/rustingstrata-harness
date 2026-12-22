@@ -85,6 +85,9 @@ struct App<'a> {
     approvals: Vec<(String, String)>,
     /// Request id of the approval currently being asked about.
     approval_id: String,
+    /// The main agent is working on a turn. A subagent can ask for approval after the turn ended, so this is
+    /// what the screen goes back to once the approvals are answered.
+    turn_running: bool,
     busy_since: Instant,
     ctx_used: u64,
     rate: Option<f64>,
@@ -139,6 +142,7 @@ pub fn run(cfg: &Config, info: &ServerInfo, shared: &Shared, tx: &Sender<ToAgent
         state: State::Idle,
         approvals: Vec::new(),
         approval_id: String::new(),
+        turn_running: false,
         busy_since: Instant::now(),
         ctx_used: 0,
         rate: None,
@@ -271,7 +275,11 @@ impl App<'_> {
                 }
                 self.state = State::Approval;
             }
-            Ev::TurnDone => self.state = State::Idle,
+            Ev::TurnDone => {
+                self.turn_running = false;
+                // A subagent may still be waiting for an answer.
+                self.state = if self.approvals.is_empty() { State::Idle } else { State::Approval };
+            }
             Ev::Todo(text) => {
                 let done = text.lines().filter(|l| l.starts_with("[x]")).count();
                 self.plan = Some((done, text.lines().count()));
@@ -467,6 +475,7 @@ impl App<'_> {
                 }
                 self.push(Kind::User, text.clone());
                 self.state = State::Busy;
+                self.turn_running = true;
                 self.busy_since = Instant::now();
                 let _ = self.tx.send(ToAgent::User(text));
             }
@@ -483,7 +492,7 @@ impl App<'_> {
             self.approval_id = next.0.clone();
             self.state = State::Approval;
         } else {
-            self.state = State::Busy;
+            self.state = if self.turn_running { State::Busy } else { State::Idle };
         }
         if !note.is_empty() {
             self.push(Kind::Info, note.into());
@@ -524,6 +533,7 @@ impl App<'_> {
             }
             "/compact" => {
                 self.state = State::Busy;
+                self.turn_running = true;
                 self.busy_since = Instant::now();
                 let _ = self.tx.send(ToAgent::Compact);
             }
